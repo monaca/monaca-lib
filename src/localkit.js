@@ -42,6 +42,16 @@
     return /^\/(www\/|[^/]*$)/.test(key);
   };
 
+  // A prefix check would let "../app-backup/x" through for project "app".
+  var isInsideProject = function(relativePath) {
+    return !!relativePath && relativePath.split(path.sep)[0] !== '..' && !path.isAbsolute(relativePath);
+  };
+
+  // Same matcher as Monaca#getLocalProjectFiles, so ignored files stay unreadable.
+  var isIgnored = function(relativePath, ignoreList) {
+    return utils.filter([relativePath.split(path.sep).join('/')], ignoreList).length === 0;
+  };
+
   /**
    * @class Localkit
    * @description
@@ -1013,37 +1023,44 @@
 
       filePath = path.join(projectPath, filePath);
 
-      // A prefix check would let "../app-backup/x" through for project "app".
-      var relativePath = path.relative(path.resolve(projectPath), path.resolve(filePath));
+      var realFilePath;
+      try {
+        var ignoreList = this.monaca._filterMonacaIgnore(projectPath),
+          checkServed = function(relativePath) {
+            if (!isInsideProject(relativePath)) {
+              throw new Error('File is outside of project path.');
+            }
+            if (!isServedFile(relativePath) || isIgnored(relativePath, ignoreList)) {
+              throw new Error('File is not served to the debugger: ' + origFilePath);
+            }
+          };
 
-      if (!relativePath || relativePath.split(path.sep)[0] === '..' || path.isAbsolute(relativePath)) {
-        deferred.reject(new Error('File is outside of project path.'));
+        // Checked before touching the file system so that outside paths
+        // cannot be probed for existence.
+        checkServed(path.relative(path.resolve(projectPath), path.resolve(filePath)));
+
+        // fs.readFile follows symlinks, so the real target must pass too.
+        // realpath on both sides also handles /tmp -> /private/tmp.
+        realFilePath = fs.realpathSync(filePath);
+        checkServed(path.relative(fs.realpathSync(projectPath), realFilePath));
+
+        if (fs.statSync(realFilePath).isDirectory()) {
+          throw new Error(origFilePath + ' is a directory');
+        }
       }
-      else if (!isServedFile(relativePath)) {
-        deferred.reject(new Error('File is not served to the debugger: ' + origFilePath));
+      catch (error) {
+        deferred.reject(error.code === 'ENOENT' ? origFilePath + ' doesn\'t exist.' : error);
+        return deferred.promise;
       }
-      else {
-        fs.exists(filePath, function(exists) {
-          if (!exists) {
-            deferred.reject(origFilePath + ' doesn\'t exist.');
-          }
-          else {
-            if (fs.lstatSync(filePath).isDirectory()) {
-              deferred.reject(filePath + ' is a directory');
-            }
-            else {
-              fs.readFile(filePath, function(error, data) {
-                if (error) {
-                  deferred.reject(error);
-                }
-                else {
-                  deferred.resolve(data);
-                }
-              });
-            }
-          }
-        });
-      }
+
+      fs.readFile(realFilePath, function(error, data) {
+        if (error) {
+          deferred.reject(error);
+        }
+        else {
+          deferred.resolve(data);
+        }
+      });
     }
 
     return deferred.promise;

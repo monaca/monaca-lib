@@ -7,6 +7,7 @@
     os = require('os');
 
   var Localkit = require(path.join(__dirname, '..', 'src', 'localkit')),
+    Monaca = require(path.join(__dirname, '..', 'src', 'monaca')),
     Api = require(path.join(__dirname, '..', 'src', 'localkit', 'api')),
     rc4 = require(path.join(__dirname, '..', 'src', 'localkit', 'rc4'));
 
@@ -63,7 +64,11 @@
         'app/config.xml': 'config',
         'app/.env': 'API_TOKEN=secret',
         'app/.git/config': 'remote',
-        'app-backup/secret.txt': 'sibling'
+        'app/.monacaignore': 'node_modules\n',
+        'app/www/node_modules/lib.js': 'ignored',
+        'app/www/assets/real.js': 'real',
+        'app-backup/secret.txt': 'sibling',
+        'outside/secret.txt': 'outside'
       };
 
       Object.keys(files).forEach(function(name) {
@@ -72,7 +77,19 @@
         fs.writeFileSync(file, files[name]);
       });
 
+      var links = {
+        'app/www/link-outside.txt': '../../outside/secret.txt',
+        'app/www/link-env.txt': '../.env',
+        'app/www/linkdir': '../../outside',
+        'app/www/link-inside.js': 'assets/real.js'
+      };
+
+      Object.keys(links).forEach(function(name) {
+        fs.symlinkSync(links[name], path.join(root, name));
+      });
+
       localkit = Object.create(Localkit.prototype);
+      localkit.monaca = new Monaca({ clientType: 'cli' });
       localkit.projects = {
         hasOwnProperty: function(id) { return id === 'app'; },
         getProjectById: function() { return { path: projectPath }; }
@@ -83,7 +100,7 @@
       fs.rmSync(root, { recursive: true, force: true });
     });
 
-    ['www/index.html', '/www/index.html', 'config.xml'].forEach(function(filePath) {
+    ['www/index.html', '/www/index.html', 'config.xml', 'www/link-inside.js'].forEach(function(filePath) {
       it('reads ' + filePath, function(done) {
         localkit.readProjectFile('app', filePath).then(
           function(buf) {
@@ -95,7 +112,8 @@
       });
     });
 
-    ['.env', '.git/config', 'www/.hidden', '../app-backup/secret.txt', '../../../../etc/hosts', ''].forEach(function(filePath) {
+    ['.env', '.git/config', 'www/.hidden', '../app-backup/secret.txt', '../../../../etc/hosts', '',
+      'www/link-outside.txt', 'www/link-env.txt', 'www/linkdir/secret.txt', 'www/node_modules/lib.js', 'www', 'www/missing.js'].forEach(function(filePath) {
       it('refuses "' + filePath + '"', function(done) {
         localkit.readProjectFile('app', filePath).then(
           function() { done.fail('should not be readable'); },
