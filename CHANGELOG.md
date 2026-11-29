@@ -2,6 +2,14 @@
 CHANGELOG
 ====
 
+v5.2.1
+----
+
+# Security Fixes
+
+* Localkit: Only accept pairing keys that were actually issued to a debugger
+* Localkit: Restrict file reads to the files listed in the project file tree, and reject paths outside the project directory
+
 v5.1.3
 ----
 
