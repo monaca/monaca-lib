@@ -30,6 +30,18 @@
     '.cordova', 'monaca_pairing_keys.json'
   );
 
+  // The debugger reads only what the file tree lists, so file/read uses the
+  // same rule to keep .env, .git and the like out of reach.
+  var isServedFile = function(relativePath) {
+    var key = path.join('/', relativePath).split(path.sep).join('/');
+
+    if (key.indexOf('/.') >= 0) {
+      return false;
+    }
+
+    return /^\/(www\/|[^/]*$)/.test(key);
+  };
+
   /**
    * @class Localkit
    * @description
@@ -948,18 +960,7 @@
 
     if (this.projects.hasOwnProperty(projectId)) {
       this.monaca.getLocalProjectFiles(this.projects.getProjectById(projectId).path, {
-        filter : function(fn) {
-          var key = path.join('/', fn);
-          key = key.split(path.sep).join('/');
-
-          // Exclude hidden files and folders.
-          if (key.indexOf('/.') >= 0) {
-            return false;
-          }
-
-          // Only include files in /www folder.
-          return /^\/(www\/|[^/]*$)/.test(key);
-          }
+        filter : isServedFile
         }).then(
         function(files) {
           var tmp = {};
@@ -1012,12 +1013,14 @@
 
       filePath = path.join(projectPath, filePath);
 
-      // Defence against path traversal attacks.
-      var absoluteFilePath = path.resolve(filePath),
-        absoluteProjectPath = path.resolve(projectPath);
+      // A prefix check would let "../app-backup/x" through for project "app".
+      var relativePath = path.relative(path.resolve(projectPath), path.resolve(filePath));
 
-      if (absoluteFilePath.indexOf(absoluteProjectPath) !== 0) {
+      if (!relativePath || relativePath.split(path.sep)[0] === '..' || path.isAbsolute(relativePath)) {
         deferred.reject(new Error('File is outside of project path.'));
+      }
+      else if (!isServedFile(relativePath)) {
+        deferred.reject(new Error('File is not served to the debugger: ' + origFilePath));
       }
       else {
         fs.exists(filePath, function(exists) {

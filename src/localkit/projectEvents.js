@@ -21,7 +21,7 @@
     this.sse.handleRequest = function(req, res, query) {
 
       var clientIdHash = req.headers['x-monaca-client-id-hash'],
-        pairingKey = this.localkit.pairingKeys[clientIdHash];
+        pairingKey = this.localkit.api.getPairingKey(req);
 
       if (!clientIdHash || !pairingKey || !this.localkit.api.validatePairing(req)) {
         res.writeHead(401);
@@ -37,7 +37,7 @@
 
     this.sse.on('connection', function(client) {
       var clientIdHash = client.req.headers['x-monaca-client-id-hash'],
-        pairingKey = this.localkit.pairingKeys[clientIdHash];
+        pairingKey = this.localkit.api.getPairingKey(client.req);
 
       var sendKeepaliveMessage = function() {
         var keepaliveMessage = JSON.stringify({

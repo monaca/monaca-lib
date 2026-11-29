@@ -100,9 +100,18 @@
   };
 
   Api.prototype.getPairingKey = function(request) {
-    var clientId = request.headers['x-monaca-client-id-hash'];
+    var clientId = request.headers['x-monaca-client-id-hash'],
+      pairingKeys = this.localkit.pairingKeys;
 
-    return this.localkit.pairingKeys[clientId];
+    // pairingKeys is a plain object, so names like "constructor" would
+    // resolve to Object.prototype members and pass validatePairing().
+    if (typeof clientId !== 'string' || !Object.prototype.hasOwnProperty.call(pairingKeys, clientId)) {
+      return undefined;
+    }
+
+    var pairingKey = pairingKeys[clientId];
+
+    return typeof pairingKey === 'string' ? pairingKey : undefined;
   };
 
   Api.prototype.requestHandler = function(request, response) {
