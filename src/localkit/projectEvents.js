@@ -179,13 +179,11 @@
     var projectPath = this.localkit.projects.getProjectById(projectId).path,
       pathInProject = '/' + path.relative(projectPath, filePath).split(path.sep).join('/');
 
+    // Same rule as the file/read API, so ignored files and symlinks leading
+    // outside the project are not pushed to the debugger either.
     var sendSaveEvent = function(filePath, pathInProject) {
-
-      fs.readFile(filePath, function(error, data) {
-        if (error) {
-          return;
-        }
-        else {
+      return this.localkit.readProjectFile(projectId, pathInProject).then(
+        function(data) {
           var hash = crc32(data).toString('hex');
           var base64Body = Buffer.from(data).toString('base64');
 
@@ -196,8 +194,9 @@
             contentHash: hash,
             path: pathInProject
           });
-        }
-      }.bind(this));
+        }.bind(this),
+        function() {}
+      );
     }.bind(this);
 
     if (changeType === 'create') {

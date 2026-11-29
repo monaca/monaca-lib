@@ -4,11 +4,13 @@
   // Runs offline: unlike localkit.spec.js it does not log in to Monaca.
   var path = require('path'),
     fs = require('fs'),
-    os = require('os');
+    os = require('os'),
+    fse = require('fs-extra');
 
   var Localkit = require(path.join(__dirname, '..', 'src', 'localkit')),
     Monaca = require(path.join(__dirname, '..', 'src', 'monaca')),
     Api = require(path.join(__dirname, '..', 'src', 'localkit', 'api')),
+    ProjectEvents = require(path.join(__dirname, '..', 'src', 'localkit', 'projectEvents')),
     rc4 = require(path.join(__dirname, '..', 'src', 'localkit', 'rc4'));
 
   var credentialFor = function(pairingKey) {
@@ -97,7 +99,7 @@
     });
 
     afterAll(function() {
-      fs.rmSync(root, { recursive: true, force: true });
+      fse.removeSync(root);
     });
 
     ['www/index.html', '/www/index.html', 'config.xml', 'www/link-inside.js'].forEach(function(filePath) {
@@ -109,6 +111,37 @@
           },
           function(error) { done.fail(String(error)); }
         );
+      });
+    });
+
+    describe('live reload', function() {
+      var sendFileSave = function(relativePath) {
+        var sent = [],
+          events = Object.create(ProjectEvents.prototype);
+
+        events.localkit = localkit;
+        events.sendMessage = function(message) { sent.push(message); };
+
+        return events.sendFileEvent('app', 'update', path.join(projectPath, relativePath)).then(
+          function() { return sent; }
+        );
+      };
+
+      it('sends a served file', function(done) {
+        sendFileSave('www/index.html').then(function(sent) {
+          expect(sent.length).toBe(1);
+          expect(sent[0].path).toBe('/www/index.html');
+          done();
+        }, done.fail);
+      });
+
+      ['www/node_modules/lib.js', 'www/link-outside.txt', 'www/link-env.txt'].forEach(function(filePath) {
+        it('does not send "' + filePath + '"', function(done) {
+          sendFileSave(filePath).then(function(sent) {
+            expect(sent.length).toBe(0);
+            done();
+          }, done.fail);
+        });
       });
     });
 
