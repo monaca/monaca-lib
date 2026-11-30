@@ -10,6 +10,8 @@ v5.2.1
 * Localkit: Only accept pairing keys that were actually issued to a debugger
 * Localkit: Restrict file reads to the files listed in the project file tree, and reject paths outside the project directory
 
+Thanks to kta1kri for reporting these issues.
+
 v5.1.3
 ----
 
