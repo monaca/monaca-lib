@@ -48,6 +48,78 @@
   var USER_DATA_FILE = path.join(USER_CORDOVA, 'monaca.json');
   var CONFIG_FILE = path.join(USER_CORDOVA, 'monaca_config.json');
 
+  var WhatwgURL = require('url').URL;
+
+  var originOf = function(target) {
+    try {
+      var origin = new WhatwgURL(target).origin;
+      return origin === 'null' ? null : origin;
+    } catch (e) {
+      return null;
+    }
+  };
+
+  // request (2.x) dispatches with the legacy url.parse, which reads some hosts differently
+  // (e.g. "https://ide%2Emonaca.mobi/" is "ide" there). Credentials need both parsers to agree.
+  var legacyOriginOf = function(target) {
+    var parsed;
+    try {
+      parsed = require('url').parse(String(target));
+    } catch (e) {
+      return null;
+    }
+    if (!parsed.protocol || !parsed.hostname) {
+      return null;
+    }
+    var defaultPort = parsed.protocol === 'https:' ? '443' : (parsed.protocol === 'http:' ? '80' : null);
+    var port = parsed.port && parsed.port !== defaultPort ? ':' + parsed.port : '';
+    var hostname = parsed.hostname.indexOf(':') >= 0 ? '[' + parsed.hostname + ']' : parsed.hostname;
+    // Only the host the legacy parser picked is re-serialized, so IPv6 forms and case compare equal.
+    return originOf(parsed.protocol + '//' + hostname + port);
+  };
+
+  // Also finds the token percent-encoded, once or more. Only valid %XX sequences are decoded, so a literal
+  // "%" in an ordinary URL is not mistaken for anything.
+  var containsToken = function(target, token) {
+    var text = String(target), needle = String(token).toLowerCase();
+    for (var i = 0; i < 5; i++) {
+      if (text.toLowerCase().indexOf(needle) >= 0) {
+        return true;
+      }
+      var decoded = text.replace(/%([0-9a-f]{2})/gi, function(match, hex) {
+        return String.fromCharCode(parseInt(hex, 16));
+      });
+      if (decoded === text) {
+        return false;
+      }
+      text = decoded;
+    }
+    return true;
+  };
+
+  var isParsableUrl = function(target) {
+    return originOf(target) !== null && legacyOriginOf(target) !== null;
+  };
+
+  // A whole path segment that is "." or "..", also percent-encoded. Proxies may collapse them.
+  var hasDotSegment = function(target) {
+    var pathname;
+    try {
+      pathname = require('url').parse(String(target)).pathname || '';
+    } catch (e) {
+      return true;
+    }
+    return pathname.split('/').some(function(segment) {
+      return /^(\.|%2e){1,2}$/i.test(segment);
+    });
+  };
+
+  // IDs go into one path segment, so "/", "?", "#" and dot segments in them cannot redirect
+  // a request to another API.
+  var pathSegment = function(id) {
+    return encodeURIComponent(String(id)).replace(/\./g, '%2E');
+  };
+
   // error message
   const ERROR_DIRECTORY_PATH_MESSAGE = 'This is directory. Please provide the file path.';
 
@@ -88,7 +160,7 @@
 
       try {
         if (!fs.existsSync(USER_CORDOVA)) fs.mkdirsSync(USER_CORDOVA);
-        if (!fs.existsSync(CONFIG_FILE)) fs.writeFileSync(CONFIG_FILE, '{}');
+        if (!fs.existsSync(CONFIG_FILE)) fs.writeFileSync(CONFIG_FILE, '{}', { mode: 0o600 });
       } catch (err) {
         console.log('Could not write config file ' + err);
       }
@@ -399,6 +471,8 @@
 
   Monaca.prototype._loadAllData = function() {
     var data;
+    utils.restrictToOwner(USER_DATA_FILE);
+    utils.restrictToOwner(CONFIG_FILE);
     try {
       data = require(USER_DATA_FILE);
     } catch(e) {
@@ -426,7 +500,7 @@
         shell.mkdir('-p', path.dirname(USER_DATA_FILE));
       }
 
-      fs.writeFile(USER_DATA_FILE, jsonData, function(error) {
+      utils.writePrivateFile(USER_DATA_FILE, jsonData, function(error) {
         if (error) {
           deferred.reject(error);
         }
@@ -522,11 +596,31 @@
     }
   };
 
-  Monaca.prototype._createRequestClient = function(data) {
+  /**
+   * @param {string} target Absolute URL
+   * @return {boolean} Whether the URL is on the same origin as apiRoot or webApiRoot.
+   */
+  Monaca.prototype._isApiUrl = function(target) {
+    var origin = originOf(target);
+    if (!origin || origin !== legacyOriginOf(target)) {
+      return false;
+    }
+    return origin === originOf(this.apiRoot) || origin === originOf(this.webApiRoot);
+  };
+
+  /**
+   * @param {object} [data] Query parameters
+   * @param {string} [targetUrl] Absolute URL of the request. The API token and the session cookie are
+   *   attached only when it is on the Monaca API origin; templates are downloaded from github.com and
+   *   "monaca create --url" can point anywhere.
+   */
+  Monaca.prototype._createRequestClient = function(data, targetUrl) {
     var deferred = Q.defer(), qs = {};
 
-    var apiToken = this.getData('x-monaca-param-api-token'),
-      session = this.getData('x-monaca-param-session');
+    var withCredentials = !!targetUrl && this._isApiUrl(targetUrl),
+      apiToken = withCredentials ? this.getData('x-monaca-param-api-token') : null,
+      session = withCredentials ? this.getData('x-monaca-param-session') : null,
+      isApiUrl = this._isApiUrl.bind(this);
 
     if (apiToken) {
       qs.api_token = apiToken;
@@ -543,8 +637,23 @@
           // rejectUnauthorized: false, // DELETE
           encoding: null,
           proxy: httpProxy,
-          headers: {
-            Cookie: session || null
+          headers: session ? { Cookie: session } : {},
+          // The previous URL carries api_token in its query string.
+          removeRefererHeader: true,
+          // request (2.x) keeps an explicitly set Cookie header across redirects, even to another host.
+          followRedirect: function(response) {
+            // request (lib/redirect.js) uses an absolute Location as it is and resolves only a relative one
+            var location = response.headers.location,
+              next = !location ? null : (/^https?:/.test(location) ? location : require('url').resolve(this.uri.href, location));
+            if (!next || !isApiUrl(next)) {
+              // A redirect that keeps the query string, or embeds this URL, would hand the token to the
+              // other host.
+              if (location && apiToken && (containsToken(location, apiToken) || containsToken(next, apiToken))) {
+                return false;
+              }
+              this.removeHeader('cookie');
+            }
+            return true;
           },
           timeout: 300 * 1000
         });
@@ -563,8 +672,16 @@
     resource = resource.match(/^https?\:\/\//) ? resource : (this.apiRoot + resource);
     var deferred = Q.defer();
 
+    // request would throw inside the promise chain below and leave this request pending
+    if (!isParsableUrl(resource)) {
+      return Q.reject(new Error('Invalid URL.'));
+    }
+    if (this._isApiUrl(resource) && hasDotSegment(resource)) {
+      return Q.reject(new Error('Invalid request path.'));
+    }
+
     var createRequestClient = function() {
-      return (requestClient ? Q.resolve(requestClient) : this._createRequestClient(method === 'GET' ? data : undefined));
+      return (requestClient ? Q.resolve(requestClient) : this._createRequestClient(method === 'GET' ? data : undefined, resource));
     }.bind(this);
 
     createRequestClient().then(
@@ -689,7 +806,7 @@
     const RETRY_SLEEP_MS = 3000;
     var deferred = Q.defer();
 
-    this._post('/project/' + projectId + '/file/read/' + encodeURIComponent(remotePath), { path: remotePath }).then(
+    this._post('/project/' + pathSegment(projectId) + '/file/read/' + encodeURIComponent(remotePath), { path: remotePath }).then(
       function(data) {
         var parentDir = path.dirname(localPath);
 
@@ -756,7 +873,7 @@
             deferred.reject(error);
           }
           else {
-            this._post_file('/project/' + projectId + '/file/save/' + encodeURIComponent(remotePath), {
+            this._post_file('/project/' + pathSegment(projectId) + '/file/save/' + encodeURIComponent(remotePath), {
               path: remotePath,
 //              contentBase64: data.toString('base64')
               file: fs.createReadStream(localPath)
@@ -778,7 +895,7 @@
 
  Monaca.prototype._deleteFileFromCloud = function(projectId, remotePath) {
     var deferred = Q.defer();
-    this._post('/project/' + projectId + '/file/remove', {
+    this._post('/project/' + pathSegment(projectId) + '/file/remove', {
       paths: remotePath
     }).then(
       function() {
@@ -1130,7 +1247,7 @@
 
     let checkForMinimumRequirements = !!buildParams.checkForMinimumRequirements;
 
-    return this._get('/project/' + projectId + '/can_build_app')
+    return this._get('/project/' + pathSegment(projectId) + '/can_build_app')
     .then(
       function(data) {
         var body = this._safeParse(data.body);
@@ -1262,6 +1379,10 @@
   Monaca.prototype.download = function(url, data, filename) {
     var deferred = Q.defer();
 
+    if (!isParsableUrl(url)) {
+      return Q.reject(new Error('Invalid URL.'));
+    }
+
     var getFilename = (filename, response) => {
       var d = Q.defer();
       if (typeof filename === 'string') {
@@ -1293,9 +1414,14 @@
       return d.promise;
     };
 
-    this._createRequestClient(data).then(function(requestClient) {
+    this._createRequestClient(data, url).then(function(requestClient) {
       requestClient.get(url)
       .on('response', function(response) {
+        // Includes a redirect that was not followed because it would have carried the API token.
+        if (response.statusCode < 200 || response.statusCode >= 300) {
+          response.resume();
+          return deferred.reject(new Error('Download failed with status ' + response.statusCode + '.'));
+        }
 
         getFilename(filename, response).then(
           function (dest) {
@@ -1541,7 +1667,7 @@
    */
   Monaca.prototype.getRemoteProjectFilesByPath = function(projectId, path = '/') {
     return new Promise((resolve, reject) => {
-      this._post('/project/' + projectId + '/file/tree/byPath/' + encodeURIComponent(path), {
+      this._post('/project/' + pathSegment(projectId) + '/file/tree/byPath/' + encodeURIComponent(path), {
         path: path
       })
       .then( data => {
@@ -1581,7 +1707,7 @@
 
     utils.info('Reading Remote Files...', deferred);
 
-    this._post('/project/' + projectId + '/file/tree', {ignoredNodeModules: true}).then(
+    this._post('/project/' + pathSegment(projectId) + '/file/tree', {ignoredNodeModules: true}).then(
       function(data) {
         utils.info('Reading Remote Files [FINISHED]', deferred);
         deferred.resolve(JSON.parse(data.body).result.items);
@@ -2403,10 +2529,10 @@
 
   Monaca.prototype.pollBuildStatus = function(projectId, queueId) {
     var deferred = Q.defer();
-    var buildRoot = '/project/' + projectId + '/build';
+    var buildRoot = '/project/' + pathSegment(projectId) + '/build';
 
     var interval = setInterval(function() {
-      this._post(buildRoot + '/status/' + queueId).then(
+      this._post(buildRoot + '/status/' + pathSegment(queueId)).then(
         function(data) {
           var result = this._safeParse(data.body).result;
 
@@ -2419,7 +2545,7 @@
               deferred.resolve(result.description);
             }
             else {
-              this._post(buildRoot + '/result/' + queueId).then(
+              this._post(buildRoot + '/result/' + pathSegment(queueId)).then(
                 function(data) {
                   deferred.reject(this._safeParse(data.body).result.error_message);
                 }.bind(this),
@@ -2480,7 +2606,7 @@
    */
   Monaca.prototype.buildProject = function(projectId, params, skipPolling) {
     var deferred = Q.defer(),
-      buildRoot = '/project/' + projectId + '/build';
+      buildRoot = '/project/' + pathSegment(projectId) + '/build';
 
     params = params || {};
 
@@ -2506,7 +2632,7 @@
 
         this.pollBuildStatus(projectId, queueId).then(
           function() {
-            this._post(buildRoot + '/result/' + queueId).then(
+            this._post(buildRoot + '/result/' + pathSegment(queueId)).then(
               function(data) {
                 deferred.resolve(this._safeParse(data.body).result);
               }.bind(this),
@@ -3127,7 +3253,7 @@
 
       fs.exists(configFile, function(exists) {
         if (!exists) {
-          fs.writeFile(configFile, '{}', function(err) {
+          utils.writePrivateFile(configFile, '{}', function(err) {
             if (err) {
               deferred.reject(err);
             }
@@ -3212,7 +3338,7 @@
                 ob[key] = value;
               }
 
-              fs.writeFile(configFile, JSON.stringify(ob), function(error) {
+              utils.writePrivateFile(configFile, JSON.stringify(ob), function(error) {
                 unlock();
 
                 if (error) {
@@ -3541,7 +3667,7 @@
    * @return {Promise}
    */
   Monaca.prototype.getRemoteBuildList = function(projectId) {
-    return this._get(this.apiRoot + '/project/' + projectId + '/build/history', {
+    return this._get(this.apiRoot + '/project/' + pathSegment(projectId) + '/build/history', {
       count: 1,
       maxNum: 20
     })
@@ -3560,16 +3686,13 @@
   Monaca.prototype.startRemoteBuild = function(arg, openRemoteBuildWindow) {
     try {
       var outerDeferred = Q.defer();
+      // Resolves null when the project has no project_id yet. An invalid one is an error, not a
+      // reason to create a new cloud project and overwrite the local association.
       var getProjectId = function() {
         return this.getProjectId(arg.path)
           .then(
             function(projectId) {
-              if (typeof projectId === 'undefined') {
-                return Q.reject();
-              }
-              else {
-                return projectId;
-              }
+              return typeof projectId === 'undefined' ? null : projectId;
             }
           );
       }.bind(this)
@@ -3643,9 +3766,9 @@
             return getProjectId()
               .then(
                 function(projectId) {
-                  return projectId;
-                },
-                function() {
+                  if (projectId !== null) {
+                    return projectId;
+                  }
                   return createProject()
                     .then(
                       function(projectId) {
@@ -3695,11 +3818,11 @@
             });
             var url;
             if (arg.showSettings) {
-              url = this.apiRoot.match(/https(.*)\//)[0] + '/project/' + projectId + '/build?page=settings';
+              url = this.apiRoot.match(/https(.*)\//)[0] + '/project/' + pathSegment(projectId) + '/build?page=settings';
             } else if (arg.showUrl) {
               url = arg.showUrl.replace('%%PROJECT_ID%%', projectId);
             } else {
-              url = this.apiRoot.match(/https(.*)\//)[0] + '/project/' + projectId + '/build';
+              url = this.apiRoot.match(/https(.*)\//)[0] + '/project/' + pathSegment(projectId) + '/build';
             }
 
             if (openRemoteBuildWindow.getLibSessionCookie && openRemoteBuildWindow.getLibSessionCookie()) {
@@ -3769,7 +3892,7 @@
     }
 
     var unknownErrorMsg = 'An unknown error has occurred while attempting to submit build distribution request. (alias: ' + alias + '; parameters: ' + JSON.stringify(request_parameters) + ')';
-    var resource = '/project/' + projectId + '/distribute';
+    var resource = '/project/' + pathSegment(projectId) + '/distribute';
 
     return this._post(resource, {
       alias: alias,
@@ -3831,7 +3954,7 @@
     }
 
     var unknownErrorMsg = 'An unknown error has occurred while attempting to fetch project settings.';
-    var resource = '/project/' + project_id + '/setting/read';
+    var resource = '/project/' + pathSegment(project_id) + '/setting/read';
 
     return this._post(resource, {}).then(
       (response) => { return this._prepareResponse(response, unknownErrorMsg); },
@@ -3907,7 +4030,7 @@
     }
 
     var unknownErrorMsg = 'An unknown error has occurred while attempting to generate an Android KeyStore.';
-    var resource = '/project/' + project_id + '/setting/make/keystore';
+    var resource = '/project/' + pathSegment(project_id) + '/setting/make/keystore';
 
     return this._post(resource, {
       alias : alias_name,
@@ -3945,7 +4068,7 @@
     }
 
     var unknownErrorMsg = 'An unknown error has occurred while attempting to upload Android KeyStore to Monaca.';
-    var resource = '/project/' + project_id + '/setting/keystore/save';
+    var resource = '/project/' + pathSegment(project_id) + '/setting/keystore/save';
 
     return this._post_file(resource, {
       password: password,
@@ -3972,7 +4095,7 @@
     }
 
     var unknownErrorMsg = 'An unknown error has occurred while attempting to add an alias to the existing Android KeyStore.';
-    var resource = '/project/' + project_id + '/setting/make/alias';
+    var resource = '/project/' + pathSegment(project_id) + '/setting/make/alias';
 
     return this._post(resource, {
       alias : alias_name,
@@ -3993,7 +4116,7 @@
    */
   Monaca.prototype.removeSigningAlias = function(project_id, alias_name) {
     var unknownErrorMsg = 'An unknown error has occurred while attempting to remove your signing KeyStore alias.';
-    var resource = '/project/' + project_id + '/setting/delete/alias';
+    var resource = '/project/' + pathSegment(project_id) + '/setting/delete/alias';
 
     return this._post(resource, {
       alias : alias_name
@@ -4012,7 +4135,7 @@
    * @returns {Promise}
    */
   Monaca.prototype.exportSigningKeyStore = function(project_id, downloadToDir) {
-    var downloadTokenResource = '/project/' + project_id + '/export/keystore_android';
+    var downloadTokenResource = '/project/' + pathSegment(project_id) + '/export/keystore_android';
     var unknownErrorMsg = 'An unknown error has occurred while attempting to export the Android KeyStore.';
     var prepareDownloadErrorMsg = 'Failed to prepare to download the requested Android KeyStore.';
     
@@ -4036,7 +4159,7 @@
         (error) => { return Q.reject(error ||  unknownErrorMsg); }
       ).then(
         (token) => {
-          var downloadResource = '/project/' + project_id + '/export/keystore_android?mode=download&dlToken=' + token;
+          var downloadResource = '/project/' + pathSegment(project_id) + '/export/keystore_android?mode=download&dlToken=' + encodeURIComponent(token);
           return this._post(downloadResource, {});
         },
 

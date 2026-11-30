@@ -10,7 +10,7 @@
    *  Handles local pairing.
    */
   var LocalAuth = function() {
-    this.passwords = [];
+    this.passwords = {};
   };
 
   /**
@@ -72,7 +72,8 @@
       throw new Error('"passwordHash" argument must be a string.');
     }
 
-    var password = this.passwords[passwordHash],
+    // The hash comes from a request header. Inherited names such as "constructor" must not match.
+    var password = Object.prototype.hasOwnProperty.call(this.passwords, passwordHash) ? this.passwords[passwordHash] : undefined,
       now = Date.now();
 
     if (typeof password === 'undefined') {

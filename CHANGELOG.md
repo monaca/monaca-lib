@@ -2,6 +2,16 @@
 CHANGELOG
 ====
 
+v5.2.2
+----
+
+# Bug Fixes
+
+* Send the API token and the session only to the Monaca API, not to template or other download URLs
+* Check the project ID read from `.monaca/local_properties.json`
+* Save login and pairing data so that only the user can read it
+* Localkit: Reject malformed pairing and local authentication requests
+
 v5.2.1
 ----
 

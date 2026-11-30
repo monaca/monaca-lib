@@ -141,6 +141,7 @@
     this.pairingKeys = {};
 
     if (fs.existsSync(PAIRING_KEYS_FILE)) {
+      utils.restrictToOwner(PAIRING_KEYS_FILE);
       var jsonfile = fs.readFileSync(PAIRING_KEYS_FILE);
       this.pairingKeys = JSON.parse(jsonfile);
     }
@@ -1077,7 +1078,7 @@
     var deferred = Q.defer();
 
     this.pairingKeys = {};
-    fs.writeFile(PAIRING_KEYS_FILE, JSON.stringify(this.pairingKeys), function(error) {
+    utils.writePrivateFile(PAIRING_KEYS_FILE, JSON.stringify(this.pairingKeys), function(error) {
       if (error) {
         deferred.reject(error);
       }
