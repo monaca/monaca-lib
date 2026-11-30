@@ -7,7 +7,8 @@
     fs = require('fs'),
     crypto = require('crypto'),
     Q = require('q'),
-    rc4 = require(path.join(__dirname, 'rc4'));
+    rc4 = require(path.join(__dirname, 'rc4')),
+    utils = require(path.join(__dirname, '..', 'utils'));
 
   var PAIRING_KEYS_FILE = path.join(
     process.env[(process.platform == 'win32') ? 'USERPROFILE' : 'HOME'],
@@ -141,7 +142,7 @@
       if (this.localkit.verbose) {
         console.log('Invalid pairing paramters.');
       }
-      return this.sendJsonResponse(400, 'Must specify request token and client id hash.');
+      return this.sendJsonResponse(response, 400, 'Must specify request token and client id hash.');
     }
     else {
       this.localkit.requestPairingKey(requestToken, clientIdHash).then(
@@ -151,7 +152,7 @@
           }
           this.localkit.pairingKeys[clientIdHash] = pairingKey;
 
-          fs.writeFile(PAIRING_KEYS_FILE, JSON.stringify(this.localkit.pairingKeys),  function(error) {
+          utils.writePrivateFile(PAIRING_KEYS_FILE, JSON.stringify(this.localkit.pairingKeys), function(error) {
             if (error) {
               return this.sendJsonResponse(response, 500, 'Unable to save pairing key.');
             }
@@ -356,7 +357,7 @@
 
             this.localkit.pairingKeys[clientIdHash] = pairingKey;
 
-            var writeFile = Q.denodeify(fs.writeFile);
+            var writeFile = Q.denodeify(utils.writePrivateFile);
 
             return writeFile(PAIRING_KEYS_FILE, JSON.stringify(this.localkit.pairingKeys))
               .then(

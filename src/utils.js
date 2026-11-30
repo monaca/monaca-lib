@@ -238,7 +238,125 @@ const getXmlWidgetValue = (xml, widgetName, defaultValue = '') => {
   return typeof defaultValue === 'string' ? defaultValue : '';
 };
 
+// fs-extra 8 has no realpath.native. The native one resolves "link/.." the way the OS does.
+const nodeFs = require('fs');
+const nativeRealpath = nodeFs.realpath.native || nodeFs.realpath;
+
+// Follows symlinks to the file they point at, also when that file does not exist yet. Directories are
+// resolved by the file system (realpath), so "link/.." is not collapsed before the link is followed.
+let resolveLinkTarget = function(file, callback, depth) {
+  depth = depth || 0;
+  if (depth > 40) {
+    return callback(new Error('Too many symbolic links: ' + file));
+  }
+  fs.lstat(file, function(error, stats) {
+    if (error) {
+      return error.code === 'ENOENT' ? callback(null, file) : callback(error);
+    }
+    if (!stats.isSymbolicLink()) {
+      return callback(null, file);
+    }
+    nativeRealpath(file, function(error, realFile) {
+      if (!error) {
+        return callback(null, realFile);
+      }
+      if (error.code !== 'ENOENT') {
+        return callback(error);
+      }
+      // A dangling link: resolve the directory it points into, then follow the rest of the chain.
+      fs.readlink(file, function(error, link) {
+        if (error) {
+          return callback(error);
+        }
+        let dir = path.isAbsolute(link) ? path.dirname(link) : path.dirname(file) + path.sep + path.dirname(link);
+        nativeRealpath(dir, function(error, realDir) {
+          if (error) {
+            return callback(error);
+          }
+          resolveLinkTarget(path.join(realDir, path.basename(link)), callback, depth + 1);
+        });
+      });
+    });
+  });
+};
+
+// For login tokens and pairing keys under ~/.cordova. A new file is created with mode 0600 and then
+// renamed over the old one, so the secret is never written into a file left readable by older versions
+// (the mode of writeFile applies only when it creates the file). A symlinked file is replaced at its target.
+// On Windows the mode does not restrict access and a renamed file would drop the existing ACL, so the file
+// is written in place as before.
+let writePrivateFile = function(file, data, callback) {
+  if (process.platform === 'win32') {
+    return fs.writeFile(file, data, callback);
+  }
+
+  resolveLinkTarget(file, function(error, target) {
+    if (error) {
+      return callback(error);
+    }
+    // rename only needs a writable directory, so keep a read-only file failing as an in-place write did
+    fs.access(target, fs.constants.W_OK, function(error) {
+      if (error && error.code !== 'ENOENT') {
+        return callback(error);
+      }
+      replaceWithPrivateFile(target, data, callback);
+    });
+  });
+};
+
+let replaceWithPrivateFile = function(target, data, callback) {
+  let tmpFile = target + '.' + process.pid + '.' + require('crypto').randomBytes(6).toString('hex') + '.tmp';
+
+  fs.writeFile(tmpFile, data, { mode: 0o600, flag: 'wx' }, function(error) {
+    if (error) {
+      if (error.code === 'EEXIST') {
+        return callback(error);
+      }
+      return fs.unlink(tmpFile, function() {
+        callback(error);
+      });
+    }
+    fs.rename(tmpFile, target, function(error) {
+      if (!error) {
+        return callback(null);
+      }
+      fs.unlink(tmpFile, function() {
+        // A file mounted on its own (e.g. a container bind mount) cannot be replaced. Restrict it first,
+        // then write in place.
+        if (['EBUSY', 'EXDEV', 'EPERM'].indexOf(error.code) < 0) {
+          return callback(error);
+        }
+        fs.chmod(target, 0o600, function(chmodError) {
+          if (chmodError) {
+            return callback(chmodError);
+          }
+          fs.writeFile(target, data, callback);
+        });
+      });
+    });
+  });
+};
+
+// For the same files when they are only read in this run. Drops group and other permissions and keeps
+// the owner's as they are (a read-only file stays read-only).
+let restrictToOwner = function(file) {
+  if (process.platform === 'win32') {
+    return;
+  }
+  try {
+    let stats = fs.statSync(file);
+    let mode = stats.mode & 0o777;
+    if (stats.isFile() && (mode & 0o077)) {
+      fs.chmodSync(file, mode & 0o700);
+    }
+  } catch (e) {
+    // Missing file, or a file system without POSIX modes
+  }
+};
+
 module.exports = {
+  writePrivateFile,
+  restrictToOwner,
   isCapacitorProject,
   filterIgnoreFiles,
   isDirectory,

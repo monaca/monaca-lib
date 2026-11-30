@@ -75,6 +75,11 @@ var delProperty = function(directory, property) {
 };
 
 
+// Cloud project IDs are MongoDB ObjectIds.
+var isValidProjectId = function(value) {
+  return typeof value === 'string' && /^[0-9a-f]{24}$/i.test(value);
+};
+
 var getProperty = function(projectDir, key) {
   var deferred = Q.defer();
 
@@ -89,7 +94,19 @@ var getProperty = function(projectDir, key) {
             else {
               try {
                 var properties = JSON.parse(data.toString());
-                deferred.resolve(properties[key]);
+                var value = properties[key];
+
+                if (key === 'project_id') {
+                  if (value === undefined || value === null || value === '') {
+                    return deferred.resolve(undefined);
+                  }
+                  // The file comes with the project directory, which may be someone else's.
+                  if (!isValidProjectId(value)) {
+                    return deferred.reject(new Error('Invalid project_id in .monaca/local_properties.json.'));
+                  }
+                }
+
+                deferred.resolve(value);
               }
               catch (e) {
                 deferred.reject(e);
@@ -112,6 +129,11 @@ var getProperty = function(projectDir, key) {
 
 var setProperty = function(projectDir, key, value) {
   var deferred = Q.defer();
+
+  if (key === 'project_id' && !isValidProjectId(value)) {
+    deferred.reject(new Error('Invalid project_id: ' + value));
+    return deferred.promise;
+  }
   hasMonacaDir(projectDir).then(
     function() {
       hasPropertyFile(projectDir).then(
