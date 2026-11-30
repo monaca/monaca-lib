@@ -2,6 +2,22 @@
 CHANGELOG
 ====
 
+v5.2.3
+----
+
+# Performance
+
+* List local project files without reading directories excluded by `.monacaignore` (such as `node_modules`)
+* Read remote project directories four at a time
+* Localkit: Watch project files with OS file events where available, instead of polling every file
+
+# Bug Fixes
+
+* Fix uploads that occasionally stopped with only part of a file sent, and waited until the connection was closed
+* Retry every request that received 401 at the same time after one relogin, instead of failing all but one
+* Save login data into the existing file when its directory does not allow new files, and keep the
+  referer for downloads that carry no credentials, as before 5.2.2
+
 v5.2.2
 ----
 

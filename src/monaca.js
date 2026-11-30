@@ -16,7 +16,6 @@
     lockfile = require('lockfile'),
     tmp = require('tmp'),
     extract = require('extract-zip'),
-    glob = require('glob'),
     EventEmitter = require('events'),
     ora = require('ora'),
     compareVersions = require('compare-versions'),
@@ -97,6 +96,36 @@
     return true;
   };
 
+  // File streams in form data are opened again right before the request is built. A stream created earlier
+  // may start reading while the request client is still being prepared (the proxy setting is read
+  // asynchronously), and form-data then misses the content: the upload sent only the part headers and
+  // waited forever. A retry also needs a fresh stream, as the first attempt consumed it.
+  var reopenFileStreams = function(data) {
+    var copy = {};
+    Object.keys(data || {}).forEach(function(key) {
+      var value = data[key];
+      if (value && typeof value.pipe === 'function' && typeof value.path === 'string') {
+        if (typeof value.destroy === 'function') {
+          value.destroy();
+        }
+        copy[key] = fs.createReadStream(value.path);
+      } else {
+        copy[key] = value;
+      }
+    });
+    return copy;
+  };
+
+  // Error for a 401 that is not retried: the server's message when it gives one
+  var unauthorizedError = function(body, defaultMessage) {
+    var errorMessage = defaultMessage;
+    var bodyJson = JSON.parse(body);
+    if (body && bodyJson && bodyJson.message) {
+      errorMessage = bodyJson.message;
+    }
+    return new Error(errorMessage);
+  };
+
   var isParsableUrl = function(target) {
     return originOf(target) !== null && legacyOriginOf(target) !== null;
   };
@@ -117,7 +146,15 @@
   // IDs go into one path segment, so "/", "?", "#" and dot segments in them cannot redirect
   // a request to another API.
   var pathSegment = function(id) {
-    return encodeURIComponent(String(id)).replace(/\./g, '%2E');
+    var text = String(id);
+    var encoded;
+    try {
+      encoded = encodeURIComponent(text);
+    } catch (e) {
+      // A lone UTF-16 surrogate cannot be encoded. Plain concatenation never threw before 5.2.2.
+      encoded = encodeURIComponent(text.replace(/[\uD800-\uDFFF]/g, '\uFFFD'));
+    }
+    return encoded.replace(/\./g, '%2E');
   };
 
   // error message
@@ -638,8 +675,9 @@
           encoding: null,
           proxy: httpProxy,
           headers: session ? { Cookie: session } : {},
-          // The previous URL carries api_token in its query string.
-          removeRefererHeader: true,
+          // The previous URL carries api_token in its query string. Downloads without credentials keep
+          // the referer as before.
+          removeRefererHeader: !!apiToken,
           // request (2.x) keeps an explicitly set Cookie header across redirects, even to another host.
           followRedirect: function(response) {
             // request (lib/redirect.js) uses an absolute Location as it is and resolves only a relative one
@@ -667,10 +705,44 @@
     return deferred.promise;
   };
 
-  Monaca.prototype._request = function(method, resource, data, requestClient, isFile ) {
+  /**
+   * Decides whether a request that received 401 is retried, and relogs in when needed. Requests sent
+   * concurrently with the same session (remote listing, uploads) share one relogin. As before, an instance
+   * relogs in only once: later 401s fail with the server's message.
+   * @param {number} sentGeneration Value of _sessionGeneration when the request was sent
+   * @return {Promise} Resolves true to retry, false to fail; rejects when the relogin failed
+   */
+  Monaca.prototype._reloginForRetry = function(sentGeneration) {
+    var current = this._sessionGeneration || 0;
+    // The session was renewed after this request was sent, so the 401 is for the old one
+    if (sentGeneration < current) {
+      return Q.resolve(true);
+    }
+    if (this._reloginInFlight) {
+      return this._reloginInFlight.then(function() { return true; });
+    }
+    if (this.retry) {
+      return Q.resolve(false);
+    }
+    this.retry = true;
+    this._reloginInFlight = this.relogin().then(
+      function() {
+        this._sessionGeneration = current + 1;
+        this._reloginInFlight = null;
+      }.bind(this),
+      function(error) {
+        this._reloginInFlight = null;
+        return Q.reject(error);
+      }.bind(this)
+    );
+    return this._reloginInFlight.then(function() { return true; });
+  };
+
+  Monaca.prototype._request = function(method, resource, data, requestClient, isFile, isRetry ) {
     method = method.toUpperCase();
     resource = resource.match(/^https?\:\/\//) ? resource : (this.apiRoot + resource);
-    var deferred = Q.defer();
+    var deferred = Q.defer(),
+      sentGeneration = this._sessionGeneration || 0;
 
     // request would throw inside the promise chain below and leave this request pending
     if (!isParsableUrl(resource)) {
@@ -686,6 +758,9 @@
 
     createRequestClient().then(
       function(requestClient) {
+        if (isFile) {
+          data = reopenFileStreams(data);
+        }
         var hashData = null;
         if (! isFile) {
           hashData = {
@@ -710,20 +785,24 @@
               const unauthorizedErrorMessage = 'Error in user authentication. Please login first.';
               if (response.statusCode === 200) {
                 deferred.resolve({body: body, response: response});
-              } else if (response.statusCode === 401 && resource.startsWith(this.apiRoot) && !this.retry) {
-                  this.retry = true;
-                  this.relogin().then(function() {
-                    deferred.resolve(this._request(method, resource, data, null ));
+              } else if (response.statusCode === 401 && resource.startsWith(this.apiRoot) && !isRetry &&
+                  resource !== this.apiRoot + '/user/login') {
+                  // The login request itself is excluded: it runs inside the relogin it would wait for.
+                  this._reloginForRetry(sentGeneration).then(function(retry) {
+                    if (retry) {
+                      deferred.resolve(this._request(method, resource, data, null, isFile, true));
+                      return;
+                    }
+                    try {
+                      deferred.reject(unauthorizedError(body, unauthorizedErrorMessage));
+                    } catch (e) {
+                      deferred.reject(new Error(unauthorizedErrorMessage));
+                    }
                   }.bind(this), function(error) {
                     deferred.reject(new Error(unauthorizedErrorMessage));
                   });
               } else if (response.statusCode === 401) {
-                let errorMessage = unauthorizedErrorMessage;
-                const bodyJson = JSON.parse(body);
-                if (body && bodyJson && bodyJson.message) {
-                  errorMessage = bodyJson.message;
-                }
-                deferred.reject(new Error(errorMessage));
+                deferred.reject(unauthorizedError(body, unauthorizedErrorMessage));
               } else {
                 try {
                   deferred.reject(JSON.parse(body));
@@ -1589,44 +1668,49 @@
 
     utils.info('Reading Remote Files...', deferred, spinner);
 
+    // Directories are read in breadth-first order, a few at a time. Results are applied in queue order,
+    // so the file list keeps the same key order as reading them one by one.
+    const READ_DIR_CONCURRENCY = 4;
     let readDirRecursive = (path) => {
-      let readDirQueue = [],
+      let readDirQueue = [path],
         fileList = {};
-      let readDir = (path) => {
-        let getItemList = (path) => {
-          return new Promise((resolve,reject) => {
-            utils.spinnerLoading(spinner, 'Reading Remote File: ' + path);
-            this.getRemoteProjectFilesByPath(projectId, path)
-            .then(files => {
-              return resolve(files);
-            })
-            .catch(err => {
-              return reject(err);
-            });
 
-          });
+      let readBatch = () => {
+        if (readDirQueue.length === 0) {
+          return Promise.resolve(fileList);
         }
-        let processItemList = (files) => {
-          if (files && !utils.isEmptyObject(files)) {
-            files = utils.filterIgnoreFiles(files, ignoreList, true);
-            for (let fileKey in files) {
-              let file = files[fileKey];
-              fileList[fileKey] = file;
-              if (file.type === 'dir') {
-                readDirQueue.push(fileKey);
-                continue;
+        let batch = readDirQueue.splice(0, READ_DIR_CONCURRENCY);
+        // Wait for the whole batch and report the first failure in queue order, as reading one by one did
+        let settled = batch.map((dir) => {
+          utils.spinnerLoading(spinner, 'Reading Remote File: ' + dir);
+          return Promise.resolve()
+            .then(() => this.getRemoteProjectFilesByPath(projectId, dir))
+            .then((files) => ({ files: files }), (error) => ({ error: error, failed: true }));
+        });
+        return Promise.all(settled).then((outcomes) => {
+          let failure = outcomes.filter((outcome) => outcome.failed)[0];
+          if (failure) {
+            throw failure.error;
+          }
+          return outcomes.map((outcome) => outcome.files);
+        }).then((results) => {
+          results.forEach((files) => {
+            if (files && !utils.isEmptyObject(files)) {
+              files = utils.filterIgnoreFiles(files, ignoreList, true);
+              for (let fileKey in files) {
+                let file = files[fileKey];
+                fileList[fileKey] = file;
+                if (file.type === 'dir') {
+                  readDirQueue.push(fileKey);
+                }
               }
             }
-          }
-          if (readDirQueue.length > 0) {
-            return readDir(readDirQueue.shift());
-          }
-          return fileList;
-        }
-        return getItemList(path)
-          .then(processItemList);
-      }
-      return readDir(path);
+          });
+          return readBatch();
+        });
+      };
+
+      return Promise.resolve().then(readBatch);
     }
 
     readDirRecursive('/')
@@ -1782,16 +1866,8 @@
           // create .monacaignore if there isn't
           let ignoreList = this._filterMonacaIgnore(projectDir);
 
-          // Read all files from project directory
-          filteredList = glob.sync("**/*",
-            {
-              cwd: path.resolve(projectDir),
-              dot: true,
-            }
-          );
-
-          // filter list from .monacaignore
-          filteredList = utils.filter(filteredList, ignoreList);
+          // Read the project files that .monacaignore does not exclude
+          filteredList = utils.listProjectEntries(path.resolve(projectDir), ignoreList);
           // user-defined filter functions
           if (options && options.filter && typeof options.filter === 'function') {
             filteredList = filteredList.filter(options.filter);

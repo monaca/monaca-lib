@@ -304,33 +304,58 @@ let writePrivateFile = function(file, data, callback) {
   });
 };
 
-let replaceWithPrivateFile = function(target, data, callback) {
-  let tmpFile = target + '.' + process.pid + '.' + require('crypto').randomBytes(6).toString('hex') + '.tmp';
-
-  fs.writeFile(tmpFile, data, { mode: 0o600, flag: 'wx' }, function(error) {
+// Writes into the existing file, as versions before 5.2.2 did, after making it private when it is a
+// regular file. Used when a new file cannot be created next to it or renamed over it.
+let writeInPlace = function(target, data, callback) {
+  fs.stat(target, function(error, stats) {
     if (error) {
-      if (error.code === 'EEXIST') {
-        return callback(error);
-      }
-      return fs.unlink(tmpFile, function() {
-        callback(error);
-      });
+      return callback(error);
     }
-    fs.rename(tmpFile, target, function(error) {
-      if (!error) {
-        return callback(null);
+    if (!stats.isFile()) {
+      return fs.writeFile(target, data, callback);
+    }
+    fs.chmod(target, 0o600, function(chmodError) {
+      if (chmodError) {
+        return callback(chmodError);
       }
-      fs.unlink(tmpFile, function() {
-        // A file mounted on its own (e.g. a container bind mount) cannot be replaced. Restrict it first,
-        // then write in place.
-        if (['EBUSY', 'EXDEV', 'EPERM'].indexOf(error.code) < 0) {
+      fs.writeFile(target, data, callback);
+    });
+  });
+};
+
+let replaceWithPrivateFile = function(target, data, callback) {
+  // A FIFO or device keeps receiving the data as before instead of being replaced by a file
+  fs.stat(target, function(statError, stats) {
+    if (!statError && !stats.isFile()) {
+      return writeInPlace(target, data, callback);
+    }
+
+    let tmpFile = target + '.' + process.pid + '.' + require('crypto').randomBytes(6).toString('hex') + '.tmp';
+
+    fs.writeFile(tmpFile, data, { mode: 0o600, flag: 'wx' }, function(error) {
+      if (error) {
+        if (error.code === 'EEXIST') {
           return callback(error);
         }
-        fs.chmod(target, 0o600, function(chmodError) {
-          if (chmodError) {
-            return callback(chmodError);
+        return fs.unlink(tmpFile, function() {
+          // The directory does not allow a new file (e.g. ~/.cordova is 0500), but the file itself may
+          // be writable, as it was enough before 5.2.2
+          if (!statError && ['EACCES', 'EPERM', 'EROFS'].indexOf(error.code) >= 0) {
+            return writeInPlace(target, data, callback);
           }
-          fs.writeFile(target, data, callback);
+          callback(error);
+        });
+      }
+      fs.rename(tmpFile, target, function(error) {
+        if (!error) {
+          return callback(null);
+        }
+        fs.unlink(tmpFile, function() {
+          // A file mounted on its own (e.g. a container bind mount) cannot be replaced
+          if (['EBUSY', 'EXDEV', 'EPERM'].indexOf(error.code) < 0) {
+            return callback(error);
+          }
+          writeInPlace(target, data, callback);
         });
       });
     });
@@ -354,7 +379,73 @@ let restrictToOwner = function(file) {
   }
 };
 
+// Lists a project the way glob.sync('**/*', { dot: true }) followed by filter(list, ignoreList) did, without
+// reading directories whose whole contents would be filtered out (node_modules and the like).
+// - ignore 3.x drops "d/x" whenever "d/" is ignored, so such a directory is not read at all
+// - glob does not crawl symlinked directories with "**", but lists their immediate children
+// - results are sorted with localeCompare, as glob does
+let listProjectEntries = function(rootDir, ignoreList) {
+  let ig = ignore().add(ignoreList || []);
+  let result = [];
+
+  // Same as glob: these errors mean "nothing to list here", anything else (EACCES and the like) fails the
+  // whole listing, so that a sync never treats an unreadable directory as empty.
+  let IGNORED_READ_ERRORS = ['ENOTSUP', 'ENOTDIR', 'ENOENT', 'ELOOP', 'ENAMETOOLONG', 'UNKNOWN'];
+  let readEntries = function(relDir) {
+    try {
+      return fs.readdirSync(relDir ? path.join(rootDir, relDir) : rootDir, { withFileTypes: true });
+    } catch (e) {
+      if (IGNORED_READ_ERRORS.indexOf(e.code) >= 0) {
+        return [];
+      }
+      throw e;
+    }
+  };
+
+  // glob lstats a child before descending and skips it silently when that fails (e.g. a parent without the
+  // execute bit), then descends into a directory, or lists a symlinked directory one level deep.
+  let descentOf = function(relPath) {
+    let abs = path.join(rootDir, relPath), lstat;
+    try {
+      lstat = fs.lstatSync(abs);
+    } catch (e) {
+      return null;
+    }
+    if (lstat.isSymbolicLink()) {
+      try {
+        return fs.statSync(abs).isDirectory() ? 'link' : null;
+      } catch (e) {
+        return null;
+      }
+    }
+    return lstat.isDirectory() ? 'dir' : null;
+  };
+
+  let walk = function(relDir, throughLink) {
+    readEntries(relDir).forEach(function(entry) {
+      let relPath = relDir ? relDir + '/' + entry.name : entry.name;
+
+      if (!ig.ignores(relPath)) {
+        result.push(relPath);
+      }
+      if (throughLink || ig.ignores(relPath + '/')) {
+        return;
+      }
+      let descent = descentOf(relPath);
+      if (descent) {
+        walk(relPath, descent === 'link');
+      }
+    });
+  };
+
+  walk('', false);
+  return result.sort(function(a, b) {
+    return a.localeCompare(b);
+  });
+};
+
 module.exports = {
+  listProjectEntries,
   writePrivateFile,
   restrictToOwner,
   isCapacitorProject,
