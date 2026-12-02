@@ -96,32 +96,51 @@
     return true;
   };
 
-  // File streams in form data are opened again right before the request is built. A stream created earlier
-  // may start reading while the request client is still being prepared (the proxy setting is read
-  // asynchronously), and form-data then misses the content: the upload sent only the part headers and
-  // waited forever. A retry also needs a fresh stream, as the first attempt consumed it.
-  var reopenFileStreams = function(data) {
-    var copy = {};
-    Object.keys(data || {}).forEach(function(key) {
-      var value = data[key];
-      if (value && typeof value.pipe === 'function' && typeof value.path === 'string') {
-        if (typeof value.destroy === 'function') {
-          value.destroy();
-        }
-        copy[key] = fs.createReadStream(value.path);
-      } else {
-        copy[key] = value;
-      }
+  // Uploads send the file content from memory, not an fs-extra stream. graceful-fs overrides open(), so
+  // Node restores the stream's emit when the file opens; an open slower than form-data wrapping emit drops
+  // the wrapper, and the upload sends the part headers and waits forever. A buffer can also be sent again
+  // on the retry after relogin.
+  var fileField = function(filePath, content) {
+    return { value: content, options: { filename: path.basename(filePath) } };
+  };
+
+  var readFileField = function(filePath) {
+    return Q.nfcall(fs.readFile, filePath).then(function(content) {
+      return fileField(filePath, content);
     });
-    return copy;
+  };
+
+  // Hash in a file/save response: {"status": "ok", "result": {"hash": {"/path": "crc32"}}}. Null when the
+  // response has none (older servers), false when the response does not confirm the save.
+  var savedHash = function(response) {
+    var json;
+    try {
+      json = JSON.parse(response.body);
+    } catch (e) {
+      return false;
+    }
+    if (!json || json.status !== 'ok') {
+      return false;
+    }
+    var hash = json.result && json.result.hash;
+    var values = hash && typeof hash === 'object' ? Object.keys(hash).map(function(key) { return hash[key]; }) : [];
+    if (values.length === 0) {
+      return null;
+    }
+    // The server sends false when it could not read the file it wrote
+    return values.length === 1 && typeof values[0] === 'string' ? values[0].toLowerCase() : false;
   };
 
   // Error for a 401 that is not retried: the server's message when it gives one
   var unauthorizedError = function(body, defaultMessage) {
     var errorMessage = defaultMessage;
-    var bodyJson = JSON.parse(body);
-    if (body && bodyJson && bodyJson.message) {
-      errorMessage = bodyJson.message;
+    try {
+      var bodyJson = JSON.parse(body);
+      if (bodyJson && bodyJson.message) {
+        errorMessage = bodyJson.message;
+      }
+    } catch (e) {
+      // A proxy can answer 401 with HTML. Throwing here would leave the request pending.
     }
     return new Error(errorMessage);
   };
@@ -758,9 +777,6 @@
 
     createRequestClient().then(
       function(requestClient) {
-        if (isFile) {
-          data = reopenFileStreams(data);
-        }
         var hashData = null;
         if (! isFile) {
           hashData = {
@@ -793,11 +809,7 @@
                       deferred.resolve(this._request(method, resource, data, null, isFile, true));
                       return;
                     }
-                    try {
-                      deferred.reject(unauthorizedError(body, unauthorizedErrorMessage));
-                    } catch (e) {
-                      deferred.reject(new Error(unauthorizedErrorMessage));
-                    }
+                    deferred.reject(unauthorizedError(body, unauthorizedErrorMessage));
                   }.bind(this), function(error) {
                     deferred.reject(new Error(unauthorizedErrorMessage));
                   });
@@ -885,7 +897,16 @@
     const RETRY_SLEEP_MS = 3000;
     var deferred = Q.defer();
 
-    this._post('/project/' + pathSegment(projectId) + '/file/read/' + encodeURIComponent(remotePath), { path: remotePath }).then(
+    this._post('/project/' + pathSegment(projectId) + '/file/read/' + encodeURIComponent(remotePath), { path: remotePath })
+    .then(function(data) {
+      // The server sends the CRC32 of the file. A body that does not match is retried like a failed request.
+      var expected = data.response && data.response.headers['x-monaca-param-content-hash'];
+      if (expected && crc32(data.body).toString('hex') !== String(expected).toLowerCase()) {
+        return Q.reject(new Error('The downloaded content of ' + remotePath + ' is broken.'));
+      }
+      return data;
+    })
+    .then(
       function(data) {
         var parentDir = path.dirname(localPath);
 
@@ -954,10 +975,15 @@
           else {
             this._post_file('/project/' + pathSegment(projectId) + '/file/save/' + encodeURIComponent(remotePath), {
               path: remotePath,
-//              contentBase64: data.toString('base64')
-              file: fs.createReadStream(localPath)
+              file: fileField(localPath, data)
             }).then(
-              function() {
+              function(response) {
+                // The server answers with the CRC32 of the file it wrote. Fail if it is not what was sent.
+                var saved = savedHash(response);
+                if (saved === false || (saved && saved !== crc32(data).toString('hex'))) {
+                  deferred.reject(new Error('The file ' + remotePath + ' was not saved correctly.'));
+                  return;
+                }
                 deferred.resolve(remotePath);
               },
               function(error) {
@@ -1755,8 +1781,12 @@
         path: path
       })
       .then( data => {
-        let files = null;;
-        if (data && data.body) files = JSON.parse(data.body).result.items;
+        let files = JSON.parse(data.body).result.items;
+        // Reading a broken list as an empty directory would delete its files on sync with --delete. The
+        // server sends an empty directory as [] and any other list as an object.
+        if (!files || typeof files !== 'object' || (Array.isArray(files) && files.length > 0)) {
+          throw new Error('Could not read the file list of ' + path + '.');
+        }
         resolve(files);
       })
       .catch( err => {
@@ -1879,7 +1909,14 @@
 
         utils.info('Reading Local Files [Calculating File Checksum]', deferred, spinner);
 
+        // A file removed or made unreadable after listing. Throwing in this callback would leave the
+        // promise pending, and the CLI would exit as if the sync succeeded.
+        let statError = null;
+
         filteredList.forEach(function(file) {
+          if (statError) {
+            return;
+          }
           let obj = {},
             key = path.join('/', file);
 
@@ -1889,7 +1926,13 @@
 
           let absolutePath = path.join(projectDir, file);
 
-          let fileStat = fs.lstatSync(absolutePath);
+          let fileStat;
+          try {
+            fileStat = fs.lstatSync(absolutePath);
+          } catch (error) {
+            statError = error;
+            return;
+          }
           if (fileStat.isDirectory()) {
             obj.type = 'dir';
           }
@@ -1910,6 +1953,10 @@
             promises.push(deferred.promise);
           }
         });
+
+        if (statError) {
+          return deferred.reject(statError);
+        }
 
         Q.all(promises).then(
           function(results) {
@@ -2368,6 +2415,8 @@
           keys = result.keys,
           projectId = result.projectId;
 
+        let deletion = Q.resolve();
+
         if (options && !options.dryrun && options.delete && filesToBeDeleted && Object.keys(filesToBeDeleted)) {
 
           if (options && options.userDefinedSelectedFileFlag === true) {
@@ -2375,20 +2424,20 @@
             modifiedFiles.deleted = filesToBeDeleted;
           }
 
-          this._deleteFileFromCloud(projectId, Object.keys(filesToBeDeleted))
-          .then(
-            function() {
-              console.log(Object.keys(filesToBeDeleted)
-                .map(function(f) {
-                  return "deleted -> " + f;
-                })
-                .join("\n")
-              );
-            },
-            function(err) {
-              console.log("\nfile delete error ->  : " + JSON.stringify(err));
-            }
-          )
+          // The upload fails when the deletion fails, instead of only logging it
+          if (Object.keys(filesToBeDeleted).length > 0) {
+            deletion = this._deleteFileFromCloud(projectId, Object.keys(filesToBeDeleted))
+            .then(
+              function() {
+                console.log(Object.keys(filesToBeDeleted)
+                  .map(function(f) {
+                    return "deleted -> " + f;
+                  })
+                  .join("\n")
+                );
+              }
+            );
+          }
         }
 
         let uploaded = modifiedFiles.uploaded;
@@ -2440,9 +2489,9 @@
           return d.promise;
         }.bind(this);
 
-        Q.all(Object.keys(uploaded).map(qLimit(function(key) {
+        Q.all([deletion].concat(Object.keys(uploaded).map(qLimit(function(key) {
           return uploadFile(key);
-        }.bind(this))))
+        }.bind(this)))))
         .then(
           function() {
             deferred.resolve(modifiedFiles);
@@ -2514,6 +2563,8 @@
             modifiedFiles.deleted = filesToBeDeleted;
           }
 
+          // The download fails when a local file could not be deleted, instead of only logging it
+          let deleteError = null;
           for (let f in filesToBeDeleted) {
             try {
               if (filesToBeDeleted[f].type === 'file') {
@@ -2526,7 +2577,11 @@
               }
             } catch (err) {
               console.log("Error deleting " + filesToBeDeleted[f].type + ": " + f);
+              deleteError = deleteError || err;
             }
+          }
+          if (deleteError) {
+            return deferred.reject(deleteError);
           }
         }
 
@@ -4146,11 +4201,11 @@
     var unknownErrorMsg = 'An unknown error has occurred while attempting to upload Android KeyStore to Monaca.';
     var resource = '/project/' + pathSegment(project_id) + '/setting/keystore/save';
 
-    return this._post_file(resource, {
-      password: password,
-      isOverwrite: 'true',
-      file: fs.createReadStream(filePath)
-    }).then(
+    return readFileField(filePath).then((file) => this._post_file(resource, {
+        password: password,
+        isOverwrite: 'true',
+        file: file
+      })).then(
       (response) => { return this._prepareResponse(response, unknownErrorMsg); },
       (error) => { return Q.reject(error || unknownErrorMsg); }
     );
@@ -4453,9 +4508,9 @@
       return Q.reject(ERROR_DIRECTORY_PATH_MESSAGE);
     }
 
-    return this._post_file(resource, {
-      file: fs.createReadStream(filePath)
-    }).then(
+    return readFileField(filePath).then((file) => this._post_file(resource, {
+        file: file
+      })).then(
       (response) => { return this._prepareResponse(response, unknownErrorMsg); },
       (error) => { return Q.reject(error || unknownErrorMsg); }
     );
@@ -4482,9 +4537,9 @@
       return Q.reject(ERROR_DIRECTORY_PATH_MESSAGE);
     }
 
-    return this._post_file(resource, {
-      file: fs.createReadStream(filePath)
-    }).then(
+    return readFileField(filePath).then((file) => this._post_file(resource, {
+        file: file
+      })).then(
       (response) => { return this._prepareResponse(response, unknownErrorMsg); },
       (error) => { return Q.reject(error || unknownErrorMsg); }
     );
@@ -4512,10 +4567,10 @@
       return Q.reject(ERROR_DIRECTORY_PATH_MESSAGE);
     }
 
-    return this._post_file(resource, {
-      password: password,
-      file: fs.createReadStream(filePath)
-    }).then(
+    return readFileField(filePath).then((file) => this._post_file(resource, {
+        password: password,
+        file: file
+      })).then(
       (response) => { return this._prepareResponse(response, unknownErrorMsg); },
       (error) => { return Q.reject(error || unknownErrorMsg); }
     );

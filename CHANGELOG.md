@@ -14,6 +14,9 @@ v5.2.3
 # Bug Fixes
 
 * Fix uploads that occasionally stopped with only part of a file sent, and waited until the connection was closed
+* Fail uploads and downloads whose content does not match the CRC32 from the server, instead of reporting success
+* Fail a sync, instead of ending as a success, when the remote file list is broken, a local file disappears
+  during the sync, the server answers 401 with a non-JSON body, or `--delete` could not delete the remote or local files
 * Retry every request that received 401 at the same time after one relogin, instead of failing all but one
 * Save login data into the existing file when its directory does not allow new files, and keep the
   referer for downloads that carry no credentials, as before 5.2.2

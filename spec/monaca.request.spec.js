@@ -326,32 +326,50 @@
     });
   });
 
-  describe('file upload with a stream that started reading early', function() {
-    it('sends the whole file', function(done) {
+  describe('file uploads', function() {
+    it('send each file in full, from memory rather than an fs stream', function(done) {
       var home = makeHome();
-      fs.writeFileSync(path.join(home, 'upload.txt'), 'FILECONTENT-' + new Array(2000).join('x'));
+      var names = ['a.css', 'key.keystore', 'c.cer', 'p.mobileprovision', 'd.p12'];
+      names.forEach(function(name, i) {
+        // Binary content with CR, LF and bytes above 0x7f, so that any change shows in the comparison
+        var content = Buffer.alloc(1000 + i * 700);
+        for (var j = 0; j < content.length; j++) { content[j] = (j * 31 + i) & 0xff; }
+        fs.writeFileSync(path.join(home, name), content);
+      });
       runChild(home, [
-        "var http = require('http'), fs = require('fs'), path = require('path'), Monaca = require(path.join(SRC, 'monaca'));",
-        "var got = null;",
-        "var srv = http.createServer(function(req, res) { var n = 0; req.on('data', function(c) { n += c.length; }); req.on('end', function() {",
-        "  got = { length: +req.headers['content-length'], received: n }; res.writeHead(200, { 'Content-Type': 'application/json' }); res.end('{}'); }); });",
+        "var http = require('http'), fs = require('fs'), path = require('path');",
+        // monaca.js reads files through fs-extra, whose createReadStream is not the one of fs
+        "var fse = require(path.join(SRC, '..', 'node_modules', 'fs-extra')), streams = 0;",
+        "[fs, fse].forEach(function(mod) { var orig = mod.createReadStream; mod.createReadStream = function() { streams++; return orig.apply(mod, arguments); }; });",
+        "var Monaca = require(path.join(SRC, 'monaca')), parts = {};",
+        "var srv = http.createServer(function(req, res) { var b = []; req.on('data', function(c) { b.push(c); }); req.on('end', function() {",
+        "  var body = Buffer.concat(b), text = body.toString('latin1'), m = text.match(/filename=\"([^\"]+)\"/);",
+        "  if (m) {",
+        "    var start = text.indexOf('\\r\\n\\r\\n', m.index) + 4, end = text.indexOf('\\r\\n--', start);",
+        "    var original = fs.readFileSync(path.join(process.env.HOME, m[1]));",
+        "    parts[m[1]] = { same: body.slice(start, end).equals(original), lengthOk: +req.headers['content-length'] === body.length };",
+        "  }",
+        "  res.writeHead(200, { 'Content-Type': 'application/json' }); res.end('{\"status\":\"ok\",\"result\":{}}'); }); });",
         "srv.listen(0, '127.0.0.1', function() {",
         "  var m = new Monaca('http://127.0.0.1:' + srv.address().port + '/api', { clientType: 'cli' });",
-        "  var stream = fs.createReadStream(path.join(process.env.HOME, 'upload.txt'));",
-        // Drain the stream before the request is built, as happens when it starts flowing too early
-        "  stream.resume();",
-        "  stream.on('end', function() {",
-        "    var t = setTimeout(function() { console.log(JSON.stringify({ result: 'hang', got: got })); process.exit(0); }, 5000);",
-        "    m._post_file('/upload', { path: '/upload.txt', file: stream }).then(",
-        "      function() { clearTimeout(t); console.log(JSON.stringify({ result: 'ok', got: got })); process.exit(0); },",
-        "      function(e) { clearTimeout(t); console.log(JSON.stringify({ result: 'failed ' + e.message, got: got })); process.exit(0); });",
-        "  });",
+        "  var f = function(n) { return path.join(process.env.HOME, n); };",
+        "  var t = setTimeout(function() { console.log(JSON.stringify({ result: 'hang', parts: parts })); process.exit(0); }, 10000);",
+        "  Promise.all([",
+        "    m.uploadFile('5f0000000000000000000abc', f('a.css'), '/www/a.css'),",
+        "    m.uploadSigningKeyStore('5f0000000000000000000abc', f('key.keystore'), 'pw'),",
+        "    m.uploadSigningCertificate(f('c.cer')),",
+        "    m.uploadSigningProvisioningProfile(f('p.mobileprovision')),",
+        "    m.uploadSigningPKCS12(f('d.p12'), 'pw')",
+        "  ]).then(function() { clearTimeout(t); console.log(JSON.stringify({ result: 'ok', parts: parts, streams: streams })); process.exit(0); },",
+        "    function(e) { clearTimeout(t); console.log(JSON.stringify({ result: 'failed ' + (e && e.message || e), parts: parts })); process.exit(0); });",
         "});"
       ].join('\n')).then(function(r) {
         fse.removeSync(home);
         expect(r.result).toBe('ok');
-        expect(r.got.received).toBe(r.got.length);
-        expect(r.got.received).toBeGreaterThan(2000);
+        expect(r.streams).toBe(0);
+        names.forEach(function(name) {
+          expect(r.parts[name]).toEqual({ same: true, lengthOk: true });
+        });
         done();
       }, done.fail);
     });
@@ -370,13 +388,13 @@
         "    return res.end('{\"status\":\"ok\",\"result\":{\"token\":\"R2\"}}'); }",
         "  var ok = (req.headers.cookie || '') === 'S=2'; uploads.push({ ok: ok, hasContent: b.indexOf('FILECONTENT') >= 0, hasPath: b.indexOf('/www/upload.txt') >= 0 });",
         "  if (!ok) { res.writeHead(401, { 'Content-Type': 'application/json' }); return res.end('{\"message\":\"expired\"}'); }",
-        "  res.writeHead(200, { 'Content-Type': 'application/json' }); res.end('{}');",
+        "  res.writeHead(200, { 'Content-Type': 'application/json' }); res.end('{\"status\":\"ok\",\"result\":{}}');",
         "}); });",
         "srv.listen(0, '127.0.0.1', function() {",
         "  var m = new Monaca('http://127.0.0.1:' + srv.address().port + '/api', { clientType: 'cli' });",
         "  m.setData({ reloginToken: 'R', 'x-monaca-param-session': 'S=1' }).then(function() {",
         "    var t = setTimeout(function() { console.log(JSON.stringify({ result: 'hang', uploads: uploads })); process.exit(0); }, 5000);",
-        "    return m._post_file('/upload', { path: '/www/upload.txt', file: fs.createReadStream(path.join(process.env.HOME, 'upload.txt')) }).then(",
+        "    return m.uploadFile('5f0000000000000000000abc', path.join(process.env.HOME, 'upload.txt'), '/www/upload.txt').then(",
         "      function() { clearTimeout(t); console.log(JSON.stringify({ result: 'ok', uploads: uploads })); process.exit(0); },",
         "      function(e) { clearTimeout(t); console.log(JSON.stringify({ result: 'failed ' + e.message, uploads: uploads })); process.exit(0); });",
         "  });",
