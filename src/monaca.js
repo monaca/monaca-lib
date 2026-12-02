@@ -16,7 +16,6 @@
     lockfile = require('lockfile'),
     tmp = require('tmp'),
     extract = require('extract-zip'),
-    glob = require('glob'),
     EventEmitter = require('events'),
     ora = require('ora'),
     compareVersions = require('compare-versions'),
@@ -97,6 +96,55 @@
     return true;
   };
 
+  // Uploads send the file content from memory, not an fs-extra stream. graceful-fs overrides open(), so
+  // Node restores the stream's emit when the file opens; an open slower than form-data wrapping emit drops
+  // the wrapper, and the upload sends the part headers and waits forever. A buffer can also be sent again
+  // on the retry after relogin.
+  var fileField = function(filePath, content) {
+    return { value: content, options: { filename: path.basename(filePath) } };
+  };
+
+  var readFileField = function(filePath) {
+    return Q.nfcall(fs.readFile, filePath).then(function(content) {
+      return fileField(filePath, content);
+    });
+  };
+
+  // Hash in a file/save response: {"status": "ok", "result": {"hash": {"/path": "crc32"}}}. Null when the
+  // response has none (older servers), false when the response does not confirm the save.
+  var savedHash = function(response) {
+    var json;
+    try {
+      json = JSON.parse(response.body);
+    } catch (e) {
+      return false;
+    }
+    if (!json || json.status !== 'ok') {
+      return false;
+    }
+    var hash = json.result && json.result.hash;
+    var values = hash && typeof hash === 'object' ? Object.keys(hash).map(function(key) { return hash[key]; }) : [];
+    if (values.length === 0) {
+      return null;
+    }
+    // The server sends false when it could not read the file it wrote
+    return values.length === 1 && typeof values[0] === 'string' ? values[0].toLowerCase() : false;
+  };
+
+  // Error for a 401 that is not retried: the server's message when it gives one
+  var unauthorizedError = function(body, defaultMessage) {
+    var errorMessage = defaultMessage;
+    try {
+      var bodyJson = JSON.parse(body);
+      if (bodyJson && bodyJson.message) {
+        errorMessage = bodyJson.message;
+      }
+    } catch (e) {
+      // A proxy can answer 401 with HTML. Throwing here would leave the request pending.
+    }
+    return new Error(errorMessage);
+  };
+
   var isParsableUrl = function(target) {
     return originOf(target) !== null && legacyOriginOf(target) !== null;
   };
@@ -117,7 +165,15 @@
   // IDs go into one path segment, so "/", "?", "#" and dot segments in them cannot redirect
   // a request to another API.
   var pathSegment = function(id) {
-    return encodeURIComponent(String(id)).replace(/\./g, '%2E');
+    var text = String(id);
+    var encoded;
+    try {
+      encoded = encodeURIComponent(text);
+    } catch (e) {
+      // A lone UTF-16 surrogate cannot be encoded. Plain concatenation never threw before 5.2.2.
+      encoded = encodeURIComponent(text.replace(/[\uD800-\uDFFF]/g, '\uFFFD'));
+    }
+    return encoded.replace(/\./g, '%2E');
   };
 
   // error message
@@ -638,8 +694,9 @@
           encoding: null,
           proxy: httpProxy,
           headers: session ? { Cookie: session } : {},
-          // The previous URL carries api_token in its query string.
-          removeRefererHeader: true,
+          // The previous URL carries api_token in its query string. Downloads without credentials keep
+          // the referer as before.
+          removeRefererHeader: !!apiToken,
           // request (2.x) keeps an explicitly set Cookie header across redirects, even to another host.
           followRedirect: function(response) {
             // request (lib/redirect.js) uses an absolute Location as it is and resolves only a relative one
@@ -667,10 +724,44 @@
     return deferred.promise;
   };
 
-  Monaca.prototype._request = function(method, resource, data, requestClient, isFile ) {
+  /**
+   * Decides whether a request that received 401 is retried, and relogs in when needed. Requests sent
+   * concurrently with the same session (remote listing, uploads) share one relogin. As before, an instance
+   * relogs in only once: later 401s fail with the server's message.
+   * @param {number} sentGeneration Value of _sessionGeneration when the request was sent
+   * @return {Promise} Resolves true to retry, false to fail; rejects when the relogin failed
+   */
+  Monaca.prototype._reloginForRetry = function(sentGeneration) {
+    var current = this._sessionGeneration || 0;
+    // The session was renewed after this request was sent, so the 401 is for the old one
+    if (sentGeneration < current) {
+      return Q.resolve(true);
+    }
+    if (this._reloginInFlight) {
+      return this._reloginInFlight.then(function() { return true; });
+    }
+    if (this.retry) {
+      return Q.resolve(false);
+    }
+    this.retry = true;
+    this._reloginInFlight = this.relogin().then(
+      function() {
+        this._sessionGeneration = current + 1;
+        this._reloginInFlight = null;
+      }.bind(this),
+      function(error) {
+        this._reloginInFlight = null;
+        return Q.reject(error);
+      }.bind(this)
+    );
+    return this._reloginInFlight.then(function() { return true; });
+  };
+
+  Monaca.prototype._request = function(method, resource, data, requestClient, isFile, isRetry ) {
     method = method.toUpperCase();
     resource = resource.match(/^https?\:\/\//) ? resource : (this.apiRoot + resource);
-    var deferred = Q.defer();
+    var deferred = Q.defer(),
+      sentGeneration = this._sessionGeneration || 0;
 
     // request would throw inside the promise chain below and leave this request pending
     if (!isParsableUrl(resource)) {
@@ -710,20 +801,20 @@
               const unauthorizedErrorMessage = 'Error in user authentication. Please login first.';
               if (response.statusCode === 200) {
                 deferred.resolve({body: body, response: response});
-              } else if (response.statusCode === 401 && resource.startsWith(this.apiRoot) && !this.retry) {
-                  this.retry = true;
-                  this.relogin().then(function() {
-                    deferred.resolve(this._request(method, resource, data, null ));
+              } else if (response.statusCode === 401 && resource.startsWith(this.apiRoot) && !isRetry &&
+                  resource !== this.apiRoot + '/user/login') {
+                  // The login request itself is excluded: it runs inside the relogin it would wait for.
+                  this._reloginForRetry(sentGeneration).then(function(retry) {
+                    if (retry) {
+                      deferred.resolve(this._request(method, resource, data, null, isFile, true));
+                      return;
+                    }
+                    deferred.reject(unauthorizedError(body, unauthorizedErrorMessage));
                   }.bind(this), function(error) {
                     deferred.reject(new Error(unauthorizedErrorMessage));
                   });
               } else if (response.statusCode === 401) {
-                let errorMessage = unauthorizedErrorMessage;
-                const bodyJson = JSON.parse(body);
-                if (body && bodyJson && bodyJson.message) {
-                  errorMessage = bodyJson.message;
-                }
-                deferred.reject(new Error(errorMessage));
+                deferred.reject(unauthorizedError(body, unauthorizedErrorMessage));
               } else {
                 try {
                   deferred.reject(JSON.parse(body));
@@ -806,7 +897,16 @@
     const RETRY_SLEEP_MS = 3000;
     var deferred = Q.defer();
 
-    this._post('/project/' + pathSegment(projectId) + '/file/read/' + encodeURIComponent(remotePath), { path: remotePath }).then(
+    this._post('/project/' + pathSegment(projectId) + '/file/read/' + encodeURIComponent(remotePath), { path: remotePath })
+    .then(function(data) {
+      // The server sends the CRC32 of the file. A body that does not match is retried like a failed request.
+      var expected = data.response && data.response.headers['x-monaca-param-content-hash'];
+      if (expected && crc32(data.body).toString('hex') !== String(expected).toLowerCase()) {
+        return Q.reject(new Error('The downloaded content of ' + remotePath + ' is broken.'));
+      }
+      return data;
+    })
+    .then(
       function(data) {
         var parentDir = path.dirname(localPath);
 
@@ -875,10 +975,15 @@
           else {
             this._post_file('/project/' + pathSegment(projectId) + '/file/save/' + encodeURIComponent(remotePath), {
               path: remotePath,
-//              contentBase64: data.toString('base64')
-              file: fs.createReadStream(localPath)
+              file: fileField(localPath, data)
             }).then(
-              function() {
+              function(response) {
+                // The server answers with the CRC32 of the file it wrote. Fail if it is not what was sent.
+                var saved = savedHash(response);
+                if (saved === false || (saved && saved !== crc32(data).toString('hex'))) {
+                  deferred.reject(new Error('The file ' + remotePath + ' was not saved correctly.'));
+                  return;
+                }
                 deferred.resolve(remotePath);
               },
               function(error) {
@@ -1589,44 +1694,49 @@
 
     utils.info('Reading Remote Files...', deferred, spinner);
 
+    // Directories are read in breadth-first order, a few at a time. Results are applied in queue order,
+    // so the file list keeps the same key order as reading them one by one.
+    const READ_DIR_CONCURRENCY = 4;
     let readDirRecursive = (path) => {
-      let readDirQueue = [],
+      let readDirQueue = [path],
         fileList = {};
-      let readDir = (path) => {
-        let getItemList = (path) => {
-          return new Promise((resolve,reject) => {
-            utils.spinnerLoading(spinner, 'Reading Remote File: ' + path);
-            this.getRemoteProjectFilesByPath(projectId, path)
-            .then(files => {
-              return resolve(files);
-            })
-            .catch(err => {
-              return reject(err);
-            });
 
-          });
+      let readBatch = () => {
+        if (readDirQueue.length === 0) {
+          return Promise.resolve(fileList);
         }
-        let processItemList = (files) => {
-          if (files && !utils.isEmptyObject(files)) {
-            files = utils.filterIgnoreFiles(files, ignoreList, true);
-            for (let fileKey in files) {
-              let file = files[fileKey];
-              fileList[fileKey] = file;
-              if (file.type === 'dir') {
-                readDirQueue.push(fileKey);
-                continue;
+        let batch = readDirQueue.splice(0, READ_DIR_CONCURRENCY);
+        // Wait for the whole batch and report the first failure in queue order, as reading one by one did
+        let settled = batch.map((dir) => {
+          utils.spinnerLoading(spinner, 'Reading Remote File: ' + dir);
+          return Promise.resolve()
+            .then(() => this.getRemoteProjectFilesByPath(projectId, dir))
+            .then((files) => ({ files: files }), (error) => ({ error: error, failed: true }));
+        });
+        return Promise.all(settled).then((outcomes) => {
+          let failure = outcomes.filter((outcome) => outcome.failed)[0];
+          if (failure) {
+            throw failure.error;
+          }
+          return outcomes.map((outcome) => outcome.files);
+        }).then((results) => {
+          results.forEach((files) => {
+            if (files && !utils.isEmptyObject(files)) {
+              files = utils.filterIgnoreFiles(files, ignoreList, true);
+              for (let fileKey in files) {
+                let file = files[fileKey];
+                fileList[fileKey] = file;
+                if (file.type === 'dir') {
+                  readDirQueue.push(fileKey);
+                }
               }
             }
-          }
-          if (readDirQueue.length > 0) {
-            return readDir(readDirQueue.shift());
-          }
-          return fileList;
-        }
-        return getItemList(path)
-          .then(processItemList);
-      }
-      return readDir(path);
+          });
+          return readBatch();
+        });
+      };
+
+      return Promise.resolve().then(readBatch);
     }
 
     readDirRecursive('/')
@@ -1671,8 +1781,12 @@
         path: path
       })
       .then( data => {
-        let files = null;;
-        if (data && data.body) files = JSON.parse(data.body).result.items;
+        let files = JSON.parse(data.body).result.items;
+        // Reading a broken list as an empty directory would delete its files on sync with --delete. The
+        // server sends an empty directory as [] and any other list as an object.
+        if (!files || typeof files !== 'object' || (Array.isArray(files) && files.length > 0)) {
+          throw new Error('Could not read the file list of ' + path + '.');
+        }
         resolve(files);
       })
       .catch( err => {
@@ -1782,16 +1896,8 @@
           // create .monacaignore if there isn't
           let ignoreList = this._filterMonacaIgnore(projectDir);
 
-          // Read all files from project directory
-          filteredList = glob.sync("**/*",
-            {
-              cwd: path.resolve(projectDir),
-              dot: true,
-            }
-          );
-
-          // filter list from .monacaignore
-          filteredList = utils.filter(filteredList, ignoreList);
+          // Read the project files that .monacaignore does not exclude
+          filteredList = utils.listProjectEntries(path.resolve(projectDir), ignoreList);
           // user-defined filter functions
           if (options && options.filter && typeof options.filter === 'function') {
             filteredList = filteredList.filter(options.filter);
@@ -1803,7 +1909,14 @@
 
         utils.info('Reading Local Files [Calculating File Checksum]', deferred, spinner);
 
+        // A file removed or made unreadable after listing. Throwing in this callback would leave the
+        // promise pending, and the CLI would exit as if the sync succeeded.
+        let statError = null;
+
         filteredList.forEach(function(file) {
+          if (statError) {
+            return;
+          }
           let obj = {},
             key = path.join('/', file);
 
@@ -1813,7 +1926,13 @@
 
           let absolutePath = path.join(projectDir, file);
 
-          let fileStat = fs.lstatSync(absolutePath);
+          let fileStat;
+          try {
+            fileStat = fs.lstatSync(absolutePath);
+          } catch (error) {
+            statError = error;
+            return;
+          }
           if (fileStat.isDirectory()) {
             obj.type = 'dir';
           }
@@ -1834,6 +1953,10 @@
             promises.push(deferred.promise);
           }
         });
+
+        if (statError) {
+          return deferred.reject(statError);
+        }
 
         Q.all(promises).then(
           function(results) {
@@ -2292,6 +2415,8 @@
           keys = result.keys,
           projectId = result.projectId;
 
+        let deletion = Q.resolve();
+
         if (options && !options.dryrun && options.delete && filesToBeDeleted && Object.keys(filesToBeDeleted)) {
 
           if (options && options.userDefinedSelectedFileFlag === true) {
@@ -2299,20 +2424,20 @@
             modifiedFiles.deleted = filesToBeDeleted;
           }
 
-          this._deleteFileFromCloud(projectId, Object.keys(filesToBeDeleted))
-          .then(
-            function() {
-              console.log(Object.keys(filesToBeDeleted)
-                .map(function(f) {
-                  return "deleted -> " + f;
-                })
-                .join("\n")
-              );
-            },
-            function(err) {
-              console.log("\nfile delete error ->  : " + JSON.stringify(err));
-            }
-          )
+          // The upload fails when the deletion fails, instead of only logging it
+          if (Object.keys(filesToBeDeleted).length > 0) {
+            deletion = this._deleteFileFromCloud(projectId, Object.keys(filesToBeDeleted))
+            .then(
+              function() {
+                console.log(Object.keys(filesToBeDeleted)
+                  .map(function(f) {
+                    return "deleted -> " + f;
+                  })
+                  .join("\n")
+                );
+              }
+            );
+          }
         }
 
         let uploaded = modifiedFiles.uploaded;
@@ -2364,9 +2489,9 @@
           return d.promise;
         }.bind(this);
 
-        Q.all(Object.keys(uploaded).map(qLimit(function(key) {
+        Q.all([deletion].concat(Object.keys(uploaded).map(qLimit(function(key) {
           return uploadFile(key);
-        }.bind(this))))
+        }.bind(this)))))
         .then(
           function() {
             deferred.resolve(modifiedFiles);
@@ -2438,6 +2563,8 @@
             modifiedFiles.deleted = filesToBeDeleted;
           }
 
+          // The download fails when a local file could not be deleted, instead of only logging it
+          let deleteError = null;
           for (let f in filesToBeDeleted) {
             try {
               if (filesToBeDeleted[f].type === 'file') {
@@ -2450,7 +2577,11 @@
               }
             } catch (err) {
               console.log("Error deleting " + filesToBeDeleted[f].type + ": " + f);
+              deleteError = deleteError || err;
             }
+          }
+          if (deleteError) {
+            return deferred.reject(deleteError);
           }
         }
 
@@ -4070,11 +4201,11 @@
     var unknownErrorMsg = 'An unknown error has occurred while attempting to upload Android KeyStore to Monaca.';
     var resource = '/project/' + pathSegment(project_id) + '/setting/keystore/save';
 
-    return this._post_file(resource, {
-      password: password,
-      isOverwrite: 'true',
-      file: fs.createReadStream(filePath)
-    }).then(
+    return readFileField(filePath).then((file) => this._post_file(resource, {
+        password: password,
+        isOverwrite: 'true',
+        file: file
+      })).then(
       (response) => { return this._prepareResponse(response, unknownErrorMsg); },
       (error) => { return Q.reject(error || unknownErrorMsg); }
     );
@@ -4377,9 +4508,9 @@
       return Q.reject(ERROR_DIRECTORY_PATH_MESSAGE);
     }
 
-    return this._post_file(resource, {
-      file: fs.createReadStream(filePath)
-    }).then(
+    return readFileField(filePath).then((file) => this._post_file(resource, {
+        file: file
+      })).then(
       (response) => { return this._prepareResponse(response, unknownErrorMsg); },
       (error) => { return Q.reject(error || unknownErrorMsg); }
     );
@@ -4406,9 +4537,9 @@
       return Q.reject(ERROR_DIRECTORY_PATH_MESSAGE);
     }
 
-    return this._post_file(resource, {
-      file: fs.createReadStream(filePath)
-    }).then(
+    return readFileField(filePath).then((file) => this._post_file(resource, {
+        file: file
+      })).then(
       (response) => { return this._prepareResponse(response, unknownErrorMsg); },
       (error) => { return Q.reject(error || unknownErrorMsg); }
     );
@@ -4436,10 +4567,10 @@
       return Q.reject(ERROR_DIRECTORY_PATH_MESSAGE);
     }
 
-    return this._post_file(resource, {
-      password: password,
-      file: fs.createReadStream(filePath)
-    }).then(
+    return readFileField(filePath).then((file) => this._post_file(resource, {
+        password: password,
+        file: file
+      })).then(
       (response) => { return this._prepareResponse(response, unknownErrorMsg); },
       (error) => { return Q.reject(error || unknownErrorMsg); }
     );

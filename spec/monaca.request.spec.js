@@ -11,6 +11,16 @@
 
   var SRC = path.join(__dirname, '..', 'src');
 
+  // Each child process loads monaca.js and its dependencies, which can take seconds on a busy machine
+  var originalTimeout;
+  beforeAll(function() {
+    originalTimeout = jasmine.DEFAULT_TIMEOUT_INTERVAL;
+    jasmine.DEFAULT_TIMEOUT_INTERVAL = Math.max(originalTimeout, 30000);
+  });
+  afterAll(function() {
+    jasmine.DEFAULT_TIMEOUT_INTERVAL = originalTimeout;
+  });
+
   var runChild = function(home, code) {
     return new Promise(function(resolve, reject) {
       var script = 'var SRC = ' + JSON.stringify(SRC) + ';\n' + code;
@@ -222,6 +232,183 @@
     });
   });
 
+  describe('relogin during concurrent requests', function() {
+    var run = function(loginStatus, options) {
+      options = options || {};
+      var home = makeHome();
+      return runChild(home, [
+        "var http = require('http'), Monaca = require(require('path').join(SRC, 'monaca'));",
+        "var relogins = 0, hits = 0, expireAgainAfter = " + (options.expireAgainAfter || 0) + ", slow401 = " + (options.slow401 || 0) + ";",
+        "var srv = http.createServer(function(req, res) { var b = ''; req.on('data', function(c) { b += c; }); req.on('end', function() {",
+        "  if (req.url.indexOf('/api/user/login') === 0) { relogins++; return setTimeout(function() {",
+        "    if (" + loginStatus + " !== 200) { res.writeHead(" + loginStatus + ", { 'Content-Type': 'application/json' }); return res.end('{\"status\":\"fail\",\"message\":\"no\"}'); }",
+        "    res.writeHead(200, { 'Content-Type': 'application/json', 'x-monaca-param-api-token': 'T2', 'x-monaca-param-session': 'S=2' });",
+        "    res.end('{\"status\":\"ok\",\"result\":{\"token\":\"R2\"}}'); }, " + (options.loginDelay || 0) + "); }",
+        "  hits++;",
+        "  if (expireAgainAfter && hits > expireAgainAfter) { res.writeHead(401, { 'Content-Type': 'application/json' }); return res.end(" + JSON.stringify(options.laterBody || '{"message":"expired again"}') + "); }",
+
+        "  if ((req.headers.cookie || '') !== 'S=2') { var odd = /[13579]$/.test(req.url.split('?')[0]);",
+        "    return setTimeout(function() { res.writeHead(401, { 'Content-Type': 'application/json' }); res.end('{\"message\":\"expired\"}'); }, odd ? slow401 : 0); }",
+        "  setTimeout(function() { res.writeHead(200, { 'Content-Type': 'application/json' }); res.end('{}'); }, 10);",
+        "}); });",
+        "srv.listen(0, '127.0.0.1', function() {",
+        "  var m = new Monaca('http://127.0.0.1:' + srv.address().port + '/api', { clientType: 'cli' });",
+        "  m.setData({ reloginToken: 'R', 'x-monaca-param-session': 'FAKE_SESSION=1' }).then(function() {",
+        "    var count = " + (options.count || 4) + ", stagger = " + (options.stagger || 0) + ";",
+        "    var calls = []; for (var i = 0; i < count; i++) { calls.push(i); }",
+        "    return Promise.all(calls.map(function(i) { return new Promise(function(r) { setTimeout(r, i * stagger); }).then(function() {",
+        "      return m._get('/x/' + i).then(function() { return 'ok'; }, function(e) { return 'failed: ' + e.message; }); }); }))",
+        "      .then(function(results) { return " + (options.thenOneMore ? "m._get('/later').then(function() { return results.concat(['later ok']); }, function(e) { return results.concat(['later failed: ' + e.message]); })" : "results") + "; });",
+        "  }).then(function(results) { console.log(JSON.stringify({ results: results, relogins: relogins, hits: hits })); process.exit(0); });",
+        "});"
+      ].join('\n')).then(function(r) { fse.removeSync(home); return r; });
+    };
+
+    it('shares one relogin and retries every request that got 401', function(done) {
+      run(200).then(function(r) {
+        expect(r.results).toEqual(['ok', 'ok', 'ok', 'ok']);
+        expect(r.relogins).toBe(1);
+        done();
+      }, done.fail);
+    });
+
+    it('fails the requests, without hanging or retrying, when the relogin itself is rejected', function(done) {
+      run(401).then(function(r) {
+        expect(r.results).toEqual([1, 2, 3, 4].map(function() { return 'failed: Error in user authentication. Please login first.'; }));
+        expect(r.relogins).toBe(1);
+        expect(r.hits).toBe(4);
+        done();
+      }, done.fail);
+    });
+
+    it('retries requests sent before the relogin whose 401 arrives after it finished', function(done) {
+      run(200, { count: 10, stagger: 15, loginDelay: 60 }).then(function(r) {
+        expect(r.results.filter(function(x) { return x === 'ok'; }).length).toBe(10);
+        expect(r.relogins).toBe(1);
+        done();
+      }, done.fail);
+    });
+
+    it('relogs in only once per instance, as before, when the session expires again', function(done) {
+      run(200, { count: 2, expireAgainAfter: 4, thenOneMore: true }).then(function(r) {
+        expect(r.results).toEqual(['ok', 'ok', 'later failed: expired again']);
+        expect(r.relogins).toBe(1);
+        expect(r.hits).toBe(5);
+        done();
+      }, done.fail);
+    });
+
+    [['{}', 'a 401 body without a message'], ['Unauthorized', 'a 401 body that is not JSON']].forEach(function(c) {
+      it('fails a request that is not retried with the default message for ' + c[1], function(done) {
+        run(200, { count: 2, expireAgainAfter: 4, thenOneMore: true, laterBody: c[0] }).then(function(r) {
+          expect(r.results).toEqual(['ok', 'ok', 'later failed: Error in user authentication. Please login first.']);
+          done();
+        }, done.fail);
+      });
+    });
+
+    it('retries a request whose 401 for the old session arrives after the relogin finished', function(done) {
+      run(200, { count: 4, slow401: 200, loginDelay: 20 }).then(function(r) {
+        expect(r.results).toEqual(['ok', 'ok', 'ok', 'ok']);
+        expect(r.relogins).toBe(1);
+        expect(r.hits).toBe(8);
+        done();
+      }, done.fail);
+    });
+
+    it('fails a later request with the server message after a failed relogin', function(done) {
+      run(401, { count: 1, thenOneMore: true }).then(function(r) {
+        expect(r.results).toEqual(['failed: Error in user authentication. Please login first.', 'later failed: expired']);
+        expect(r.relogins).toBe(1);
+        expect(r.hits).toBe(2);
+        done();
+      }, done.fail);
+    });
+  });
+
+  describe('file uploads', function() {
+    it('send each file in full, from memory rather than an fs stream', function(done) {
+      var home = makeHome();
+      var names = ['a.css', 'key.keystore', 'c.cer', 'p.mobileprovision', 'd.p12'];
+      names.forEach(function(name, i) {
+        // Binary content with CR, LF and bytes above 0x7f, so that any change shows in the comparison
+        var content = Buffer.alloc(1000 + i * 700);
+        for (var j = 0; j < content.length; j++) { content[j] = (j * 31 + i) & 0xff; }
+        fs.writeFileSync(path.join(home, name), content);
+      });
+      runChild(home, [
+        "var http = require('http'), fs = require('fs'), path = require('path');",
+        // monaca.js reads files through fs-extra, whose createReadStream is not the one of fs
+        "var fse = require(path.join(SRC, '..', 'node_modules', 'fs-extra')), streams = 0;",
+        "[fs, fse].forEach(function(mod) { var orig = mod.createReadStream; mod.createReadStream = function() { streams++; return orig.apply(mod, arguments); }; });",
+        "var Monaca = require(path.join(SRC, 'monaca')), parts = {};",
+        "var srv = http.createServer(function(req, res) { var b = []; req.on('data', function(c) { b.push(c); }); req.on('end', function() {",
+        "  var body = Buffer.concat(b), text = body.toString('latin1'), m = text.match(/filename=\"([^\"]+)\"/);",
+        "  if (m) {",
+        "    var start = text.indexOf('\\r\\n\\r\\n', m.index) + 4, end = text.indexOf('\\r\\n--', start);",
+        "    var original = fs.readFileSync(path.join(process.env.HOME, m[1]));",
+        "    parts[m[1]] = { same: body.slice(start, end).equals(original), lengthOk: +req.headers['content-length'] === body.length };",
+        "  }",
+        "  res.writeHead(200, { 'Content-Type': 'application/json' }); res.end('{\"status\":\"ok\",\"result\":{}}'); }); });",
+        "srv.listen(0, '127.0.0.1', function() {",
+        "  var m = new Monaca('http://127.0.0.1:' + srv.address().port + '/api', { clientType: 'cli' });",
+        "  var f = function(n) { return path.join(process.env.HOME, n); };",
+        "  var t = setTimeout(function() { console.log(JSON.stringify({ result: 'hang', parts: parts })); process.exit(0); }, 10000);",
+        "  Promise.all([",
+        "    m.uploadFile('5f0000000000000000000abc', f('a.css'), '/www/a.css'),",
+        "    m.uploadSigningKeyStore('5f0000000000000000000abc', f('key.keystore'), 'pw'),",
+        "    m.uploadSigningCertificate(f('c.cer')),",
+        "    m.uploadSigningProvisioningProfile(f('p.mobileprovision')),",
+        "    m.uploadSigningPKCS12(f('d.p12'), 'pw')",
+        "  ]).then(function() { clearTimeout(t); console.log(JSON.stringify({ result: 'ok', parts: parts, streams: streams })); process.exit(0); },",
+        "    function(e) { clearTimeout(t); console.log(JSON.stringify({ result: 'failed ' + (e && e.message || e), parts: parts })); process.exit(0); });",
+        "});"
+      ].join('\n')).then(function(r) {
+        fse.removeSync(home);
+        expect(r.result).toBe('ok');
+        expect(r.streams).toBe(0);
+        names.forEach(function(name) {
+          expect(r.parts[name]).toEqual({ same: true, lengthOk: true });
+        });
+        done();
+      }, done.fail);
+    });
+  });
+
+  describe('file upload retried after relogin', function() {
+    it('sends the file again with its content', function(done) {
+      var home = makeHome();
+      fs.writeFileSync(path.join(home, 'upload.txt'), 'FILECONTENT');
+      runChild(home, [
+        "var http = require('http'), fs = require('fs'), path = require('path'), Monaca = require(path.join(SRC, 'monaca'));",
+        "var uploads = [];",
+        "var srv = http.createServer(function(req, res) { var b = ''; req.on('data', function(c) { b += c; }); req.on('end', function() {",
+        "  if (req.url.indexOf('/api/user/login') === 0) {",
+        "    res.writeHead(200, { 'Content-Type': 'application/json', 'x-monaca-param-api-token': 'T2', 'x-monaca-param-session': 'S=2' });",
+        "    return res.end('{\"status\":\"ok\",\"result\":{\"token\":\"R2\"}}'); }",
+        "  var ok = (req.headers.cookie || '') === 'S=2'; uploads.push({ ok: ok, hasContent: b.indexOf('FILECONTENT') >= 0, hasPath: b.indexOf('/www/upload.txt') >= 0 });",
+        "  if (!ok) { res.writeHead(401, { 'Content-Type': 'application/json' }); return res.end('{\"message\":\"expired\"}'); }",
+        "  res.writeHead(200, { 'Content-Type': 'application/json' }); res.end('{\"status\":\"ok\",\"result\":{}}');",
+        "}); });",
+        "srv.listen(0, '127.0.0.1', function() {",
+        "  var m = new Monaca('http://127.0.0.1:' + srv.address().port + '/api', { clientType: 'cli' });",
+        "  m.setData({ reloginToken: 'R', 'x-monaca-param-session': 'S=1' }).then(function() {",
+        "    var t = setTimeout(function() { console.log(JSON.stringify({ result: 'hang', uploads: uploads })); process.exit(0); }, 5000);",
+        "    return m.uploadFile('5f0000000000000000000abc', path.join(process.env.HOME, 'upload.txt'), '/www/upload.txt').then(",
+        "      function() { clearTimeout(t); console.log(JSON.stringify({ result: 'ok', uploads: uploads })); process.exit(0); },",
+        "      function(e) { clearTimeout(t); console.log(JSON.stringify({ result: 'failed ' + e.message, uploads: uploads })); process.exit(0); });",
+        "  });",
+        "});"
+      ].join('\n')).then(function(r) {
+        fse.removeSync(home);
+        expect(r.result).toBe('ok');
+        expect(r.uploads.length).toBe(2);
+        expect(r.uploads[1]).toEqual({ ok: true, hasContent: true, hasPath: true });
+        done();
+      }, done.fail);
+    });
+  });
+
   describe('project_id', function() {
     var home, result;
 
@@ -414,6 +601,110 @@
           fse.removeSync(dir);
         }
       });
+    });
+  });
+
+  describe('behavior kept from 5.2.1', function() {
+    var utils = require(path.join(SRC, 'utils'));
+
+    it('saves into a writable file when its directory does not allow new files', function(done) {
+      if (process.platform === 'win32' || (process.getuid && process.getuid() === 0)) {
+        return done();
+      }
+      var dir = fs.mkdtempSync(path.join(os.tmpdir(), 'monaca-ro-dir-'));
+      var file = path.join(dir, 'monaca.json');
+      fs.writeFileSync(file, 'old'); fs.chmodSync(file, 0o644);
+      fs.chmodSync(dir, 0o500);
+      utils.writePrivateFile(file, 'new', function(error) {
+        fs.chmodSync(dir, 0o700);
+        try {
+          expect(error).toBeNull();
+          expect(fs.readFileSync(file, 'utf8')).toBe('new');
+          expect((fs.statSync(file).mode & 0o777).toString(8)).toBe('600');
+          expect(fs.readdirSync(dir)).toEqual(['monaca.json']);
+          done();
+        } catch (e) {
+          done.fail(e);
+        } finally {
+          fse.removeSync(dir);
+        }
+      });
+    });
+
+    it('still fails when neither the directory nor the file is writable', function(done) {
+      if (process.platform === 'win32' || (process.getuid && process.getuid() === 0)) {
+        return done();
+      }
+      var dir = fs.mkdtempSync(path.join(os.tmpdir(), 'monaca-ro-both-'));
+      var file = path.join(dir, 'monaca.json');
+      fs.writeFileSync(file, 'old'); fs.chmodSync(file, 0o400);
+      fs.chmodSync(dir, 0o500);
+      utils.writePrivateFile(file, 'new', function(error) {
+        fs.chmodSync(dir, 0o700); fs.chmodSync(file, 0o600);
+        expect(error && error.code).toBe('EACCES');
+        expect(fs.readFileSync(file, 'utf8')).toBe('old');
+        fse.removeSync(dir);
+        done();
+      });
+    });
+
+    it('writes into a FIFO instead of replacing it', function(done) {
+      if (process.platform === 'win32') {
+        return done();
+      }
+      var dir = fs.mkdtempSync(path.join(os.tmpdir(), 'monaca-fifo-'));
+      var fifo = path.join(dir, 'pairing.json');
+      if (childProcess.spawnSync('mkfifo', [fifo]).status !== 0) {
+        fse.removeSync(dir);
+        return done();
+      }
+      var reader = fs.createReadStream(fifo), got = '';
+      reader.on('data', function(c) { got += c; });
+      reader.on('end', function() {
+        expect(got).toBe('{"k":1}');
+        expect(fs.statSync(fifo).isFIFO()).toBe(true);
+        fse.removeSync(dir);
+        done();
+      });
+      utils.writePrivateFile(fifo, '{"k":1}', function(error) {
+        expect(error).toBeNull();
+      });
+    });
+
+    it('keeps the referer on redirects of downloads that carry no credentials', function(done) {
+      var home = makeHome();
+      runChild(home, [
+        "var http = require('http'), Monaca = require(require('path').join(SRC, 'monaca'));",
+        "var seen = [];",
+        "var srv = http.createServer(function(req, res) { seen.push({ url: req.url, referer: req.headers.referer || null });",
+        "  if (req.url === '/start') { res.writeHead(302, { Location: '/next' }); return res.end(); } res.end('x'); });",
+        "srv.listen(0, '127.0.0.1', function() {",
+        "  var m = new Monaca('http://127.0.0.1:9/api', { clientType: 'cli' });",
+        "  m._get('http://127.0.0.1:' + srv.address().port + '/start').catch(function() {}).then(function() { console.log(JSON.stringify(seen)); process.exit(0); });",
+        "});"
+      ].join('\n')).then(function(seen) {
+        fse.removeSync(home);
+        expect(seen[1].url).toBe('/next');
+        expect(seen[1].referer).toContain('/start');
+        done();
+      }, done.fail);
+    });
+
+    it('does not throw for a project id that cannot be URL-encoded', function(done) {
+      var home = makeHome();
+      runChild(home, [
+        "var Monaca = require(require('path').join(SRC, 'monaca'));",
+        "var m = new Monaca('http://127.0.0.1:9/api', { clientType: 'cli' }), paths = [];",
+        "m._request = function(method, resource) { paths.push(resource); return Promise.reject(new Error('stop')); };",
+        "var result;",
+        "try { result = m.checkBuildAvailability({ projectId: 'a\\ud800b' }, { platform: 'android', purpose: 'debug' }); } catch (e) { console.log(JSON.stringify({ threw: e.message })); process.exit(0); }",
+        "result.catch(function() {}).then(function() { console.log(JSON.stringify({ paths: paths })); process.exit(0); });"
+      ].join('\n')).then(function(r) {
+        fse.removeSync(home);
+        expect(r.threw).toBeUndefined();
+        expect(r.paths).toEqual(['/project/a%EF%BF%BDb/can_build_app']);
+        done();
+      }, done.fail);
     });
   });
 
